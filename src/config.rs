@@ -60,6 +60,23 @@ pub struct ChainConfig {
     /// Override the start block of event-signature collection on this chain.
     #[serde(default)]
     pub start_block: Option<u64>,
+    /// Extra path names for this chain, besides its id and the built-in name.
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+/// Built-in path names: `/<name>` works the same as `/<chain id>`.
+pub fn builtin_name(id: u64) -> Option<&'static str> {
+    Some(match id {
+        1 => "mainnet",
+        10 => "optimism",
+        8453 => "base",
+        42161 => "arbitrum",
+        11155111 => "sepolia",
+        11155420 => "op-sepolia",
+        84532 => "base-sepolia",
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -33,6 +33,8 @@ pub struct App {
     pub lag_alarm: u64,
     pub forward_refused: AtomicU64,
     pub backup: Option<Arc<crate::backup::Backup>>,
+    /// Path name -> chain id.
+    pub names: BTreeMap<String, u64>,
 }
 
 pub fn public_router(app: Arc<App>) -> Router {
@@ -71,7 +73,8 @@ async fn rpc_two(State(app): State<Arc<App>>, Path((a, b)): Path<(String, String
 }
 
 async fn serve(app: Arc<App>, chain: &str, body: Bytes) -> Response {
-    let Some(chain) = chain.parse::<u64>().ok().and_then(|id| app.chains.get(&id).cloned()) else {
+    let id = chain.parse::<u64>().ok().or_else(|| app.names.get(&chain.to_ascii_lowercase()).copied());
+    let Some(chain) = id.and_then(|id| app.chains.get(&id).cloned()) else {
         return json_response(StatusCode::NOT_FOUND, r#"{"error":"unknown chain"}"#.into());
     };
     let v: Value = match serde_json::from_slice(&body) {

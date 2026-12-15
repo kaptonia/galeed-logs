@@ -45,7 +45,7 @@ cp config.example.toml config.toml      # set data_dir to a local directory
 
 On first start it follows each chain from the current head and backfills history in the background. With public nodes the five chains took about half an hour. Watch `http://127.0.0.1:8545/health`; `backfilling` at 0 means done.
 
-Then in each app's network settings add `http://127.0.0.1:8545/<chain id>` to the chain's endpoint list, for example `http://127.0.0.1:8545/11155111` for Sepolia. Keep the public nodes: contract state, receipts and transactions still come from them.
+Then in each app's network settings add `http://127.0.0.1:8545/<chain name>` to the chain's endpoint list, for example `http://127.0.0.1:8545/sepolia`. Names and ids are interchangeable: `mainnet` (1), `optimism` (10), `base` (8453), `sepolia` (11155111), `op-sepolia` (11155420); `/11155111` and `/sepolia` are the same address. Keep the public nodes: contract state, receipts and transactions still come from them.
 
 ## Deploy on a server
 
@@ -79,7 +79,7 @@ The script creates the system user `galeed-logs`, puts the config in `/etc/galee
 
 `/health` can be public; it holds no tokens or addresses. The admin interface listens on `127.0.0.1:8546` only; use it over SSH.
 
-**4. Access tokens (optional).** With `tokens` empty the address is `https://logs.example.com/<chain id>`. With tokens it becomes `https://logs.example.com/<token>/<chain id>` and requests without one get 404. Keep the token in the environment file and write `tokens = ["env:GALEED_LOGS_TOKEN"]`.
+**4. Access tokens (optional).** With `tokens` empty the address is `https://logs.example.com/<chain name or id>`. With tokens it becomes `https://logs.example.com/<token>/<chain name or id>` and requests without one get 404. Keep the token in the environment file and write `tokens = ["env:GALEED_LOGS_TOKEN"]`.
 
 ## Configuration
 

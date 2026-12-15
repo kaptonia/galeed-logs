@@ -77,6 +77,8 @@ upstreams = [
 #   poll_ms  = 1000    head poll interval
 #   start_block = N    start of event-signature collection (needed for chains without
 #                      fixed contracts in the rules)
+#   names = ["..."]   extra path names; mainnet, optimism, base, arbitrum, sepolia,
+#                      op-sepolia and base-sepolia are built in
 
 # Daily snapshot. Without [backup.s3] the snapshot stays in data_dir/backup only.
 # [backup]

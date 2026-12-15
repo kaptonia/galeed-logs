@@ -45,7 +45,7 @@ cp config.example.toml config.toml      # 把 data_dir 改成本机的目录
 
 第一次启动从各链当前链头开始跟进，同时在后台回填历史。用公共节点回填五条链，实测约半小时。进度看 `http://127.0.0.1:8545/health`，`backfilling` 为 0 就是回填完了。
 
-然后在应用的网络设置里，给每条链的端点表加一行 `http://127.0.0.1:8545/<链号>`，例如 Sepolia 是 `http://127.0.0.1:8545/11155111`。原有的公共节点留着：合约状态、回执、交易还靠它们。
+然后在应用的网络设置里，给每条链的端点表加一行 `http://127.0.0.1:8545/<链名>`，例如 Sepolia 是 `http://127.0.0.1:8545/sepolia`。链名与链号可以互换：`mainnet`（1）、`optimism`（10）、`base`（8453）、`sepolia`（11155111）、`op-sepolia`（11155420），`/11155111` 与 `/sepolia` 是同一个地址。原有的公共节点留着：合约状态、回执、交易还靠它们。
 
 ## 部署到云主机
 
@@ -79,7 +79,7 @@ sudo sh deploy/install.sh target/release/galeed-logs
 
 `/health` 可以对外公开，里面不含令牌与地址。管理接口只听 `127.0.0.1:8546`，经 SSH 使用。
 
-**4. 访问令牌（可选）。**`tokens` 为空时，地址是 `https://logs.example.com/<链号>`；填了令牌，地址变成 `https://logs.example.com/<令牌>/<链号>`，不带令牌的请求一律 404。令牌写在环境文件里，配置里写 `tokens = ["env:GALEED_LOGS_TOKEN"]`。
+**4. 访问令牌（可选）。**`tokens` 为空时，地址是 `https://logs.example.com/<链名或链号>`；填了令牌，地址变成 `https://logs.example.com/<令牌>/<链名或链号>`，不带令牌的请求一律 404。令牌写在环境文件里，配置里写 `tokens = ["env:GALEED_LOGS_TOKEN"]`。
 
 ## 配置
 

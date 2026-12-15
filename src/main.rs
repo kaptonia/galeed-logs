@@ -155,6 +155,7 @@ async fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         lag_alarm: cfg.alarm.as_ref().map(|a| a.lag_seconds).unwrap_or(60),
         forward_refused: Default::default(),
         backup,
+        names: chain_names(&cfg),
     });
     tokio::spawn(watchdog(app.clone(), alarms.clone(), cfg.data_dir.clone()));
 
@@ -177,6 +178,19 @@ async fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     }
     tracing::info!("stopped");
     Ok(())
+}
+
+fn chain_names(cfg: &Config) -> BTreeMap<String, u64> {
+    let mut m = BTreeMap::new();
+    for ch in &cfg.chains {
+        if let Some(n) = config::builtin_name(ch.id) {
+            m.insert(n.to_string(), ch.id);
+        }
+        for n in &ch.names {
+            m.insert(n.to_ascii_lowercase(), ch.id);
+        }
+    }
+    m
 }
 
 fn hostname() -> String {
