@@ -46,7 +46,12 @@ fn snapshot_name(unix: i64) -> String {
 
 impl Backup {
     pub fn new(cfg: BackupConfig, db_path: PathBuf, data_dir: PathBuf) -> Backup {
-        Backup { cfg, db_path, dir: data_dir.join("backup"), running: tokio::sync::Mutex::new(()) }
+        Backup {
+            cfg,
+            db_path,
+            dir: data_dir.join("backup"),
+            running: tokio::sync::Mutex::new(()),
+        }
     }
 
     pub async fn schedule(self: Arc<Self>, alarms: Arc<Alarms>) {
@@ -98,7 +103,10 @@ impl Backup {
         // Keep only the newest local snapshot.
         for e in std::fs::read_dir(&self.dir)? {
             let p = e?.path();
-            let is_snap = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("galeed-logs-") && n.ends_with(".db.zst"));
+            let is_snap = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("galeed-logs-") && n.ends_with(".db.zst"));
             if is_snap && p != out {
                 let _ = std::fs::remove_file(&p);
             }
@@ -148,8 +156,20 @@ async fn upload(s3: &S3Config, key: &str, file: &Path) -> Result<()> {
         }
         let last = buf.len() < PART;
         let url = b.upload_part(Some(&creds), key, part_no, &upload_id).sign(SIGN_FOR);
-        let resp = http.put(url).body(buf).send().await.map_err(status_err)?.error_for_status().map_err(status_err)?;
-        let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("part {part_no} without ETag"))?.to_string();
+        let resp = http
+            .put(url)
+            .body(buf)
+            .send()
+            .await
+            .map_err(status_err)?
+            .error_for_status()
+            .map_err(status_err)?;
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| anyhow!("part {part_no} without ETag"))?
+            .to_string();
         etags.push(etag);
         part_no = part_no.checked_add(1).ok_or_else(|| anyhow!("snapshot too large"))?;
         if last {
@@ -159,7 +179,13 @@ async fn upload(s3: &S3Config, key: &str, file: &Path) -> Result<()> {
     let action = b.complete_multipart_upload(Some(&creds), key, &upload_id, etags.iter().map(String::as_str));
     let url = action.sign(SIGN_FOR);
     let body = action.body();
-    http.post(url).body(body).send().await.map_err(status_err)?.error_for_status().map_err(status_err)?;
+    http.post(url)
+        .body(body)
+        .send()
+        .await
+        .map_err(status_err)?
+        .error_for_status()
+        .map_err(status_err)?;
     Ok(())
 }
 
@@ -174,7 +200,13 @@ async fn prune(s3: &S3Config, keep_daily: usize, keep_weekly: usize) -> Result<(
         if let Some(t) = &token {
             action.with_continuation_token(t.clone());
         }
-        let resp = http.get(action.sign(SIGN_FOR)).send().await.map_err(status_err)?.error_for_status().map_err(status_err)?;
+        let resp = http
+            .get(action.sign(SIGN_FOR))
+            .send()
+            .await
+            .map_err(status_err)?
+            .error_for_status()
+            .map_err(status_err)?;
         let list = ListObjectsV2::parse_response(&resp.text().await?)?;
         keys.extend(list.contents.into_iter().map(|c| c.key));
         match list.next_continuation_token {
@@ -199,7 +231,11 @@ pub fn to_delete(keys: &[String], daily: usize, weekly: usize) -> Vec<String> {
     snaps.reverse();
     let keep_daily: Vec<&String> = snaps.iter().take(daily).copied().collect();
     let keep_weekly: Vec<&String> = snaps.iter().filter(|k| k.contains("-weekly.")).take(weekly).copied().collect();
-    snaps.into_iter().filter(|k| !keep_daily.contains(k) && !keep_weekly.contains(k)).cloned().collect()
+    snaps
+        .into_iter()
+        .filter(|k| !keep_daily.contains(k) && !keep_weekly.contains(k))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

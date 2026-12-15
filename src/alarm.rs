@@ -19,7 +19,12 @@ const QUIET: Duration = Duration::from_secs(3600);
 impl Alarms {
     pub fn new(cfg: Option<AlarmConfig>, name: String) -> Alarms {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().expect("http client");
-        Alarms { cfg, http, last: Mutex::new(HashMap::new()), name }
+        Alarms {
+            cfg,
+            http,
+            last: Mutex::new(HashMap::new()),
+            name,
+        }
     }
 
     pub fn config(&self) -> Option<&AlarmConfig> {

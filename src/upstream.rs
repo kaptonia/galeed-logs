@@ -40,8 +40,17 @@ pub struct Upstream {
 
 impl Upstream {
     pub fn new(url: String, max: u64) -> Upstream {
-        let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "upstream".into());
-        Upstream { url, host, max, width: AtomicU64::new(max), streak: AtomicU32::new(0) }
+        let host = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "upstream".into());
+        Upstream {
+            url,
+            host,
+            max,
+            width: AtomicU64::new(max),
+            streak: AtomicU32::new(0),
+        }
     }
     pub fn width(&self) -> u64 {
         self.width.load(Ordering::Relaxed).max(1)
@@ -70,7 +79,15 @@ pub struct Header {
 
 pub fn classify(status: u16, body_msg: &str) -> UpErr {
     let m = body_msg.to_ascii_lowercase();
-    if status == 429 || m.contains("rate limit") || m.contains("too many requests") || m.contains("rate-limit") || m.contains("exceeded the quota") || m.contains("throughput") || m.contains("compute units") || m.contains("error code: 1015") {
+    if status == 429
+        || m.contains("rate limit")
+        || m.contains("too many requests")
+        || m.contains("rate-limit")
+        || m.contains("exceeded the quota")
+        || m.contains("throughput")
+        || m.contains("compute units")
+        || m.contains("error code: 1015")
+    {
         return UpErr::RateLimited(trim(body_msg));
     }
     if m.contains("pruned") || m.contains("4444") || m.contains("missing trie node") || m.contains("historical state") || m.contains("not available") {
@@ -150,7 +167,9 @@ impl Client {
         if status >= 400 {
             return Err(classify(status, &format!("{} answered HTTP {status}", u.host)));
         }
-        v.get("result").cloned().ok_or_else(|| UpErr::Failed(format!("{} answered without a result", u.host)))
+        v.get("result")
+            .cloned()
+            .ok_or_else(|| UpErr::Failed(format!("{} answered without a result", u.host)))
     }
 
     pub async fn header(&self, u: &Upstream, block: &str) -> Result<Header, UpErr> {
@@ -160,17 +179,25 @@ impl Client {
 
     pub async fn code(&self, u: &Upstream, address: &[u8; 20], block: &str) -> Result<Vec<u8>, UpErr> {
         let v = self.call(u, "eth_getCode", json!([hex::encode(address), block])).await?;
-        v.as_str().and_then(hex::decode).ok_or_else(|| UpErr::Failed(format!("{} answered eth_getCode malformed", u.host)))
+        v.as_str()
+            .and_then(hex::decode)
+            .ok_or_else(|| UpErr::Failed(format!("{} answered eth_getCode malformed", u.host)))
     }
 
     /// One eth_getLogs call for our own keys, with shape checks.
     pub async fn logs(&self, u: &Upstream, keys: &Keys, from: u64, to: u64) -> Result<Vec<Log>, UpErr> {
         let filter = match keys {
-            Keys::Addresses(a) => json!({"address": a.iter().map(|x| hex::encode(x)).collect::<Vec<_>>(), "fromBlock": hex::quantity(from), "toBlock": hex::quantity(to)}),
-            Keys::Topics(t) => json!({"topics": [t.iter().map(|x| hex::encode(x)).collect::<Vec<_>>()], "fromBlock": hex::quantity(from), "toBlock": hex::quantity(to)}),
+            Keys::Addresses(a) => {
+                json!({"address": a.iter().map(|x| hex::encode(x)).collect::<Vec<_>>(), "fromBlock": hex::quantity(from), "toBlock": hex::quantity(to)})
+            }
+            Keys::Topics(t) => {
+                json!({"topics": [t.iter().map(|x| hex::encode(x)).collect::<Vec<_>>()], "fromBlock": hex::quantity(from), "toBlock": hex::quantity(to)})
+            }
         };
         let v = self.call(u, "eth_getLogs", json!([filter])).await?;
-        let arr = v.as_array().ok_or_else(|| UpErr::Failed(format!("{} answered eth_getLogs without an array", u.host)))?;
+        let arr = v
+            .as_array()
+            .ok_or_else(|| UpErr::Failed(format!("{} answered eth_getLogs without an array", u.host)))?;
         let mut out = Vec::with_capacity(arr.len());
         let mut seen = HashSet::with_capacity(arr.len());
         for x in arr {
@@ -240,7 +267,12 @@ const RETURN_AFTER: Duration = Duration::from_secs(600);
 
 impl UpstreamSet {
     pub fn new(list: Vec<Arc<Upstream>>) -> UpstreamSet {
-        UpstreamSet { list, current: AtomicUsize::new(0), switched_at: Mutex::new(None), last_error: Mutex::new(None) }
+        UpstreamSet {
+            list,
+            current: AtomicUsize::new(0),
+            switched_at: Mutex::new(None),
+            last_error: Mutex::new(None),
+        }
     }
 
     pub fn current_index(&self) -> usize {

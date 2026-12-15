@@ -155,12 +155,21 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
     if from > to {
         return Err((-32602, "invalid block range params".into()));
     }
-    let mut f = Filter { addresses: req.addresses.clone(), topics: req.topics.clone(), from, to };
+    let mut f = Filter {
+        addresses: req.addresses.clone(),
+        topics: req.topics.clone(),
+        from,
+        to,
+    };
 
     // Would the index answer this filter once the head reaches `to`?
     let indexed_at_head = {
         let c = chain.cov.read().unwrap();
-        let probe = Filter { to: c.head, from: f.from.min(c.head), ..f.clone() };
+        let probe = Filter {
+            to: c.head,
+            from: f.from.min(c.head),
+            ..f.clone()
+        };
         c.answers(&probe)
     };
     if to > head && indexed_at_head {
@@ -180,7 +189,11 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
     if answers {
         let id = chain.id;
         let q = f.clone();
-        let out = app.store.read(move |c| db::query(c, id, &q)).await.map_err(|e| (-32603, format!("internal error: {e}")))?;
+        let out = app
+            .store
+            .read(move |c| db::query(c, id, &q))
+            .await
+            .map_err(|e| (-32603, format!("internal error: {e}")))?;
         return match out {
             QueryOut::Rows(rows) => {
                 let mut s = String::with_capacity(rows.len() * 600 + 2);
@@ -200,7 +213,10 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
     // Outside the index: forward to the chain's upstreams.
     if f.to - f.from + 1 > FORWARD_SPAN {
         app.forward_refused.fetch_add(1, Ordering::Relaxed);
-        return Err((-32005, format!("logs outside the galeed-logs index are served at most {FORWARD_SPAN} blocks per request")));
+        return Err((
+            -32005,
+            format!("logs outside the galeed-logs index are served at most {FORWARD_SPAN} blocks per request"),
+        ));
     }
     f.addresses.sort();
     let logs = forward_range(app, chain, params, f.from, f.to).await?;
@@ -330,7 +346,10 @@ async fn admin_list(State(app): State<Arc<App>>, Query(q): Query<ChainQ>) -> Res
         return json_response(StatusCode::NOT_FOUND, r#"{"error":"unknown chain"}"#.into());
     };
     let id = q.chain;
-    let rows = app.store.read(move |c| Ok((db::load_watch(c, id)?, db::load_sigs(c, id)?, db::count_logs(c, id)?))).await;
+    let rows = app
+        .store
+        .read(move |c| Ok((db::load_watch(c, id)?, db::load_sigs(c, id)?, db::count_logs(c, id)?)))
+        .await;
     match rows {
         Ok((watch, sigs, n)) => {
             let head = c.cov.read().unwrap().head;
@@ -362,7 +381,10 @@ async fn admin_add(State(app): State<Arc<App>>, Json(r): Json<AddReq>) -> Respon
     };
     let res = match (&r.address, &r.signature) {
         (Some(a), None) => match hex::fixed::<20>(a) {
-            Some(addr) => c.add_address(addr, r.from.unwrap_or(0), r.label.clone().unwrap_or_else(|| "admin".into())).await,
+            Some(addr) => {
+                c.add_address(addr, r.from.unwrap_or(0), r.label.clone().unwrap_or_else(|| "admin".into()))
+                    .await
+            }
             None => return json_response(StatusCode::BAD_REQUEST, r#"{"error":"bad address"}"#.into()),
         },
         (None, Some(s)) => c.add_signature(s.clone()).await,
@@ -393,7 +415,12 @@ async fn admin_explain(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Res
         Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e}).to_string()),
     };
     let n = |b: BlockRef| if let BlockRef::Number(n) = b { n } else { 0 };
-    let f = Filter { addresses: req.addresses, topics: req.topics, from: n(req.from), to: n(req.to) };
+    let f = Filter {
+        addresses: req.addresses,
+        topics: req.topics,
+        from: n(req.from),
+        to: n(req.to),
+    };
     let plan = app.store.read(move |c| db::explain(c, chain, &f)).await;
     match plan {
         Ok(p) => json_response(StatusCode::OK, json!({"plan": p}).to_string()),

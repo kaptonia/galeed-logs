@@ -97,8 +97,16 @@ fn fast_chain(id: u64) -> bool {
 impl Chain {
     pub async fn open(cfg: &ChainConfig, rules: ChainRules, store: Arc<Store>, client: Client, alarms: Arc<Alarms>) -> Result<Arc<Chain>> {
         let main = set_of(&cfg.upstreams)?;
-        let archive = if cfg.archive.is_empty() { set_of(&cfg.upstreams)? } else { set_of(&cfg.archive)? };
-        let forward = if cfg.forward.is_empty() { set_of(&cfg.upstreams)? } else { set_of(&cfg.forward)? };
+        let archive = if cfg.archive.is_empty() {
+            set_of(&cfg.upstreams)?
+        } else {
+            set_of(&cfg.archive)?
+        };
+        let forward = if cfg.forward.is_empty() {
+            set_of(&cfg.upstreams)?
+        } else {
+            set_of(&cfg.forward)?
+        };
         let poll = Duration::from_millis(cfg.poll_ms.unwrap_or(if fast_chain(cfg.id) { 1000 } else { 4000 }));
         let chain = Arc::new(Chain {
             id: cfg.id,
@@ -134,7 +142,13 @@ impl Chain {
             })
             .await
             .map_err(|e| anyhow!("chain {id}: cannot read the head from any upstream: {e}"))?;
-            let row = ChainRow { start_block: start, head_num: latest.number, head_hash: latest.hash, final_num: latest.number, final_hash: latest.hash };
+            let row = ChainRow {
+                start_block: start,
+                head_num: latest.number,
+                head_hash: latest.hash,
+                final_num: latest.number,
+                final_hash: latest.hash,
+            };
             self.store.write(move |c| db::insert_chain(c, id, &row)).await?;
             tracing::info!(chain = id, head = latest.number, "new chain, starting from the current head");
         }
@@ -173,7 +187,13 @@ impl Chain {
         let id = self.id;
         let (row, watch, sigs) = self
             .store
-            .read(move |c| Ok((db::load_chain(c, id)?.ok_or_else(|| anyhow!("chain row missing"))?, db::load_watch(c, id)?, db::load_sigs(c, id)?)))
+            .read(move |c| {
+                Ok((
+                    db::load_chain(c, id)?.ok_or_else(|| anyhow!("chain row missing"))?,
+                    db::load_watch(c, id)?,
+                    db::load_sigs(c, id)?,
+                ))
+            })
             .await?;
         let mut cov = Coverage {
             start_block: row.start_block,
@@ -258,12 +278,20 @@ impl Chain {
             return Ok(false);
         }
         let end = latest.number.min(h + COMMIT_SPAN);
-        let next = if latest.number == h + 1 { latest } else { self.header(hex::quantity(h + 1)).await? };
+        let next = if latest.number == h + 1 {
+            latest
+        } else {
+            self.header(hex::quantity(h + 1)).await?
+        };
         if next.parent != head_hash {
             self.reorg(h).await?;
             return Ok(true);
         }
-        let end_header = if end == latest.number { latest } else { self.header(hex::quantity(end)).await? };
+        let end_header = if end == latest.number {
+            latest
+        } else {
+            self.header(hex::quantity(end)).await?
+        };
         let (addrs, topics) = self.cov.read().unwrap().caught_up();
         let mut logs = Vec::new();
         if !addrs.is_empty() {
@@ -279,7 +307,10 @@ impl Chain {
         let id = self.id;
         let lg = logs.clone();
         let hh = end_header.hash;
-        self.store.write(move |c| db::commit_follow(c, id, &lg, h, end, &hh)).await.map_err(|e| e.to_string())?;
+        self.store
+            .write(move |c| db::commit_follow(c, id, &lg, h, end, &hh))
+            .await
+            .map_err(|e| e.to_string())?;
         {
             let mut c = self.cov.write().unwrap();
             for v in c.watch.values_mut() {
@@ -317,7 +348,10 @@ impl Chain {
         };
         let canonical = self.header(hex::quantity(fnum)).await?;
         if canonical.hash != fhash {
-            let why = format!("chain {}: the finalized block {fnum} no longer matches the upstream; following stopped", self.id);
+            let why = format!(
+                "chain {}: the finalized block {fnum} no longer matches the upstream; following stopped",
+                self.id
+            );
             self.status.lock().unwrap().halted = Some(why.clone());
             self.alarms.raise(&format!("halt-{}", self.id), &why).await;
             return Err(why);
@@ -413,7 +447,11 @@ impl Chain {
             let head = self.cov.read().unwrap().head;
             let keys = job.keys.clone();
             let from = job.from;
-            let logs = if from <= head { fetch_range(&self.client, &self.main, &keys, from, head).await? } else { Vec::new() };
+            let logs = if from <= head {
+                fetch_range(&self.client, &self.main, &keys, from, head).await?
+            } else {
+                Vec::new()
+            };
             self.commit_backfill(logs, keys, head).await?;
         } else {
             let logs = fetch_range(&self.client, &self.main, &job.keys, job.from, job.to).await?;
@@ -426,7 +464,10 @@ impl Chain {
         let id = self.id;
         let lg = logs.clone();
         let k2 = keys.clone();
-        self.store.write(move |c| db::commit_backfill(c, id, &lg, &k2, to)).await.map_err(|e| e.to_string())?;
+        self.store
+            .write(move |c| db::commit_backfill(c, id, &lg, &k2, to))
+            .await
+            .map_err(|e| e.to_string())?;
         {
             let mut c = self.cov.write().unwrap();
             match &keys {
@@ -600,14 +641,33 @@ impl Chain {
         let single = UpstreamSet::new(vec![self.main.list[other].clone()]);
         let (addrs, topics): (Vec<[u8; 20]>, Vec<[u8; 32]>) = {
             let c = self.cov.read().unwrap();
-            (c.watch.iter().filter(|(_, (_, cov))| *cov >= to).map(|(k, _)| *k).collect(), c.sigs.iter().filter(|(_, cov)| **cov >= to).map(|(k, _)| *k).collect())
+            (
+                c.watch.iter().filter(|(_, (_, cov))| *cov >= to).map(|(k, _)| *k).collect(),
+                c.sigs.iter().filter(|(_, cov)| **cov >= to).map(|(k, _)| *k).collect(),
+            )
         };
         let mut checks: Vec<(Keys, Filter)> = Vec::new();
         for chunk in addrs.chunks(MAX_KEYS) {
-            checks.push((Keys::Addresses(chunk.to_vec()), Filter { addresses: chunk.to_vec(), topics: vec![], from, to }));
+            checks.push((
+                Keys::Addresses(chunk.to_vec()),
+                Filter {
+                    addresses: chunk.to_vec(),
+                    topics: vec![],
+                    from,
+                    to,
+                },
+            ));
         }
         if !topics.is_empty() {
-            checks.push((Keys::Topics(topics.clone()), Filter { addresses: vec![], topics: vec![Some(topics)], from, to }));
+            checks.push((
+                Keys::Topics(topics.clone()),
+                Filter {
+                    addresses: vec![],
+                    topics: vec![Some(topics)],
+                    from,
+                    to,
+                },
+            ));
         }
         for (keys, f) in checks {
             let theirs = fetch_range(&self.client, &single, &keys, from, to).await?;
@@ -690,12 +750,20 @@ fn plan(lag_a: &[([u8; 20], u64)], lag_t: &[([u8; 32], u64)], head: u64) -> Opti
         let mut v: Vec<([u8; 20], u64)> = lag_a.iter().filter(|(_, x)| *x < to).copied().collect();
         v.sort_by_key(|(k, x)| (*x, *k));
         v.truncate(MAX_KEYS);
-        Some(Job { keys: Keys::Addresses(v.into_iter().map(|(k, _)| k).collect()), from: c + 1, to })
+        Some(Job {
+            keys: Keys::Addresses(v.into_iter().map(|(k, _)| k).collect()),
+            from: c + 1,
+            to,
+        })
     } else {
         let c = min_t.unwrap();
         let to = head.min(c + COMMIT_SPAN);
         let keys: Vec<[u8; 32]> = lag_t.iter().filter(|(_, x)| *x < to).map(|(k, _)| *k).collect();
-        Some(Job { keys: Keys::Topics(keys), from: c + 1, to })
+        Some(Job {
+            keys: Keys::Topics(keys),
+            from: c + 1,
+            to,
+        })
     }
 }
 
@@ -719,11 +787,20 @@ mod tests {
 
     #[test]
     fn coverage_answers() {
-        let mut c = Coverage { start_block: 10, head: 100, ..Default::default() };
+        let mut c = Coverage {
+            start_block: 10,
+            head: 100,
+            ..Default::default()
+        };
         c.watch.insert([1u8; 20], (20, 100));
         c.sigs.insert([9u8; 32], 100);
         c.sigs.insert([8u8; 32], 50);
-        let f = |a: Vec<[u8; 20]>, t: Vec<Option<Vec<[u8; 32]>>>, from, to| Filter { addresses: a, topics: t, from, to };
+        let f = |a: Vec<[u8; 20]>, t: Vec<Option<Vec<[u8; 32]>>>, from, to| Filter {
+            addresses: a,
+            topics: t,
+            from,
+            to,
+        };
         assert!(c.answers(&f(vec![[1u8; 20]], vec![], 0, 100)));
         assert!(!c.answers(&f(vec![[1u8; 20]], vec![], 0, 101)));
         assert!(!c.answers(&f(vec![[2u8; 20]], vec![], 0, 100)));

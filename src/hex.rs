@@ -84,14 +84,23 @@ mod tests {
 
     #[test]
     fn topic0_matches_known_values() {
-        assert_eq!(encode(&topic0_of("Transfer(address,address,uint256)")), "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
-        assert_eq!(encode(&topic0_of("Anchored(address,bytes32)")), "0xee1610244dfc4b116b1433dd4459fd7b1d3d2bf737a05fc3f6d8f173005d7147");
+        assert_eq!(
+            encode(&topic0_of("Transfer(address,address,uint256)")),
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+        );
+        assert_eq!(
+            encode(&topic0_of("Anchored(address,bytes32)")),
+            "0xee1610244dfc4b116b1433dd4459fd7b1d3d2bf737a05fc3f6d8f173005d7147"
+        );
     }
 
     #[test]
     fn eip1167_hash_matches_eravon_constant() {
         let logic: [u8; 20] = fixed("0x63c2C2a4b21Ad15d68F2A42e746feDB1D8470875").unwrap();
-        assert_eq!(encode(&keccak(&eip1167_code(&logic))), "0x9fcd87aa6d3f7b07234d4eba0cd8277506802498b41c377764ef05b3afb5583f");
+        assert_eq!(
+            encode(&keccak(&eip1167_code(&logic))),
+            "0x9fcd87aa6d3f7b07234d4eba0cd8277506802498b41c377764ef05b3afb5583f"
+        );
     }
 
     #[test]

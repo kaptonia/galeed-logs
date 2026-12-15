@@ -130,7 +130,11 @@ pub struct Filter {
 
 impl Request {
     pub fn parse(params: &Value) -> Result<Request, String> {
-        let obj = params.as_array().and_then(|a| a.first()).and_then(Value::as_object).ok_or("eth_getLogs takes one filter object")?;
+        let obj = params
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_object)
+            .ok_or("eth_getLogs takes one filter object")?;
         let mut addresses = Vec::new();
         match obj.get("address") {
             None | Some(Value::Null) => {}
@@ -182,7 +186,13 @@ impl Request {
         if block_hash.is_some() && (obj.contains_key("fromBlock") || obj.contains_key("toBlock")) {
             return Err("blockHash cannot be combined with fromBlock or toBlock".into());
         }
-        Ok(Request { addresses, topics, from: BlockRef::parse(obj.get("fromBlock"))?, to: BlockRef::parse(obj.get("toBlock"))?, block_hash })
+        Ok(Request {
+            addresses,
+            topics,
+            from: BlockRef::parse(obj.get("fromBlock"))?,
+            to: BlockRef::parse(obj.get("toBlock"))?,
+            block_hash,
+        })
     }
 
     /// An empty alternative set at some position: nothing can match.

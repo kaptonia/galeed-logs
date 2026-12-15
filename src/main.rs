@@ -44,7 +44,9 @@ async fn main() {
 
 async fn real_main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let mut config_path = std::env::var("GALEED_LOGS_CONFIG").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("config.toml"));
+    let mut config_path = std::env::var("GALEED_LOGS_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("config.toml"));
     let mut cmd = "run".to_string();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -67,7 +69,11 @@ async fn real_main() -> Result<()> {
         "rules" => {
             for ch in &cfg.chains {
                 let r = config::rules_for(&rules, ch)?;
-                println!("chain {} start block {}", ch.id, r.start_block.map(|b| b.to_string()).unwrap_or_else(|| "-".into()));
+                println!(
+                    "chain {} start block {}",
+                    ch.id,
+                    r.start_block.map(|b| b.to_string()).unwrap_or_else(|| "-".into())
+                );
                 for c in &r.contracts {
                     println!("  contract {} {} from {}", c.name, hex::encode(&c.address), c.deploy);
                 }
@@ -90,14 +96,25 @@ async fn check(cfg: &Config, rules: &BTreeMap<u64, config::ChainRules>) -> Resul
     let mut bad = 0;
     for ch in &cfg.chains {
         let r = config::rules_for(rules, ch)?;
-        println!("chain {}: {} contracts, {} events, {} classes, start block {}", ch.id, r.contracts.len(), r.events.len(), r.classes.len(), r.start_block.unwrap_or(0));
+        println!(
+            "chain {}: {} contracts, {} events, {} classes, start block {}",
+            ch.id,
+            r.contracts.len(),
+            r.events.len(),
+            r.classes.len(),
+            r.start_block.unwrap_or(0)
+        );
         for (role, list) in [("upstream", &ch.upstreams), ("archive", &ch.archive), ("forward", &ch.forward)] {
             for u in list {
                 let up = upstream::Upstream::new(u.url()?, u.max_blocks());
                 let t = Instant::now();
                 match client.call(&up, "eth_chainId", serde_json::json!([])).await {
                     Ok(v) if v.as_str().and_then(hex::parse_quantity) == Some(ch.id) => {
-                        let head = client.header(&up, "latest").await.map(|h| h.number.to_string()).unwrap_or_else(|e| format!("head unreadable: {e}"));
+                        let head = client
+                            .header(&up, "latest")
+                            .await
+                            .map(|h| h.number.to_string())
+                            .unwrap_or_else(|e| format!("head unreadable: {e}"));
                         println!("  {role:8} {:40} ok, head {head}, {} ms", up.host, t.elapsed().as_millis());
                     }
                     Ok(v) => {
@@ -141,7 +158,10 @@ async fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         tokio::spawn(c.clone().reconcile());
     }
 
-    let backup = cfg.backup.clone().map(|b| Arc::new(backup::Backup::new(b, db_path.clone(), cfg.data_dir.clone())));
+    let backup = cfg
+        .backup
+        .clone()
+        .map(|b| Arc::new(backup::Backup::new(b, db_path.clone(), cfg.data_dir.clone())));
     if let Some(b) = &backup {
         tokio::spawn(b.clone().schedule(alarms.clone()));
     }
@@ -159,8 +179,12 @@ async fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     });
     tokio::spawn(watchdog(app.clone(), alarms.clone(), cfg.data_dir.clone()));
 
-    let public = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("binding {}", cfg.listen))?;
-    let admin = tokio::net::TcpListener::bind(&cfg.admin_listen).await.with_context(|| format!("binding {}", cfg.admin_listen))?;
+    let public = tokio::net::TcpListener::bind(&cfg.listen)
+        .await
+        .with_context(|| format!("binding {}", cfg.listen))?;
+    let admin = tokio::net::TcpListener::bind(&cfg.admin_listen)
+        .await
+        .with_context(|| format!("binding {}", cfg.admin_listen))?;
     tracing::info!(listen = %cfg.listen, admin = %cfg.admin_listen, open = cfg.tokens.is_empty(), "serving");
     tokio::spawn({
         let app = app.clone();
@@ -228,7 +252,9 @@ async fn shutdown() {
 async fn reload_on_hup(chains: BTreeMap<u64, Arc<Chain>>, config_path: PathBuf) {
     #[cfg(unix)]
     {
-        let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else { return };
+        let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else {
+            return;
+        };
         while s.recv().await.is_some() {
             match reload(&chains, &config_path).await {
                 Ok(()) => tracing::info!("rules reloaded"),
@@ -267,10 +293,20 @@ async fn watchdog(app: Arc<rpc::App>, alarms: Arc<Alarms>, data_dir: PathBuf) {
             }
             let behind = st.behind_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
             if behind > app.lag_alarm {
-                alarms.raise(&format!("lag-{id}"), &format!("chain {id} has been behind the upstream head for {behind} s; last error: {}", st.last_error.unwrap_or_default())).await;
+                alarms
+                    .raise(
+                        &format!("lag-{id}"),
+                        &format!(
+                            "chain {id} has been behind the upstream head for {behind} s; last error: {}",
+                            st.last_error.unwrap_or_default()
+                        ),
+                    )
+                    .await;
             }
             if c.main.list.len() < 2 {
-                alarms.raise(&format!("single-{id}"), &format!("chain {id} has a single upstream for backfill and following")).await;
+                alarms
+                    .raise(&format!("single-{id}"), &format!("chain {id} has a single upstream for backfill and following"))
+                    .await;
             }
         }
         if let Some(p) = disk_percent(&data_dir) {
@@ -281,7 +317,12 @@ async fn watchdog(app: Arc<rpc::App>, alarms: Arc<Alarms>, data_dir: PathBuf) {
         if refused_window.elapsed() > Duration::from_secs(3600) {
             let now = app.forward_refused.load(std::sync::atomic::Ordering::Relaxed);
             if now - last_refused > 100 {
-                alarms.raise("forward", &format!("{} log queries outside the index were refused as too wide in the last hour", now - last_refused)).await;
+                alarms
+                    .raise(
+                        "forward",
+                        &format!("{} log queries outside the index were refused as too wide in the last hour", now - last_refused),
+                    )
+                    .await;
             }
             last_refused = now;
             refused_window = Instant::now();

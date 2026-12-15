@@ -72,7 +72,10 @@ CREATE TABLE IF NOT EXISTS audit (at INTEGER, chain_id INTEGER, kind TEXT, detai
 "#;
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +137,11 @@ impl Store {
             r.pragma_update(None, "cache_size", -32768)?;
             rs.push(r);
         }
-        Ok(Arc::new(Store { writer: Mutex::new(w), readers: Mutex::new(rs), reader_slots: Semaphore::new(readers) }))
+        Ok(Arc::new(Store {
+            writer: Mutex::new(w),
+            readers: Mutex::new(rs),
+            reader_slots: Semaphore::new(readers),
+        }))
     }
 
     /// Run `f` on the writer connection on a blocking thread.
@@ -164,8 +171,10 @@ impl Store {
 // ------------------------------------------------------------------ chain state
 
 pub fn load_chain(c: &Connection, chain: u64) -> Result<Option<ChainRow>> {
-    Ok(c
-        .query_row("SELECT start_block, head_num, head_hash, final_num, final_hash FROM chain WHERE chain_id = ?", [chain as i64], |r| {
+    Ok(c.query_row(
+        "SELECT start_block, head_num, head_hash, final_num, final_hash FROM chain WHERE chain_id = ?",
+        [chain as i64],
+        |r| {
             Ok(ChainRow {
                 start_block: r.get::<_, i64>(0)? as u64,
                 head_num: r.get::<_, i64>(1)? as u64,
@@ -173,14 +182,23 @@ pub fn load_chain(c: &Connection, chain: u64) -> Result<Option<ChainRow>> {
                 final_num: r.get::<_, i64>(3)? as u64,
                 final_hash: arr(r.get(4)?),
             })
-        })
-        .optional()?)
+        },
+    )
+    .optional()?)
 }
 
 pub fn insert_chain(c: &Connection, chain: u64, row: &ChainRow) -> Result<()> {
     c.execute(
         "INSERT INTO chain (chain_id, start_block, head_num, head_hash, final_num, final_hash, updated_at) VALUES (?,?,?,?,?,?,?)",
-        params![chain as i64, row.start_block as i64, row.head_num as i64, &row.head_hash[..], row.final_num as i64, &row.final_hash[..], now()],
+        params![
+            chain as i64,
+            row.start_block as i64,
+            row.head_num as i64,
+            &row.head_hash[..],
+            row.final_num as i64,
+            &row.final_hash[..],
+            now()
+        ],
     )?;
     Ok(())
 }
@@ -188,21 +206,41 @@ pub fn insert_chain(c: &Connection, chain: u64, row: &ChainRow) -> Result<()> {
 pub fn load_watch(c: &Connection, chain: u64) -> Result<Vec<WatchRow>> {
     let mut st = c.prepare("SELECT address, from_block, covered_to, origin, label FROM watch WHERE chain_id = ?")?;
     let rows = st.query_map([chain as i64], |r| {
-        Ok(WatchRow { address: arr(r.get(0)?), from_block: r.get::<_, i64>(1)? as u64, covered_to: r.get::<_, i64>(2)? as u64, origin: r.get(3)?, label: r.get(4)? })
+        Ok(WatchRow {
+            address: arr(r.get(0)?),
+            from_block: r.get::<_, i64>(1)? as u64,
+            covered_to: r.get::<_, i64>(2)? as u64,
+            origin: r.get(3)?,
+            label: r.get(4)?,
+        })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 pub fn load_sigs(c: &Connection, chain: u64) -> Result<Vec<SigRow>> {
     let mut st = c.prepare("SELECT topic0, label, covered_to FROM sig WHERE chain_id = ?")?;
-    let rows = st.query_map([chain as i64], |r| Ok(SigRow { topic0: arr(r.get(0)?), label: r.get(1)?, covered_to: r.get::<_, i64>(2)? as u64 }))?;
+    let rows = st.query_map([chain as i64], |r| {
+        Ok(SigRow {
+            topic0: arr(r.get(0)?),
+            label: r.get(1)?,
+            covered_to: r.get::<_, i64>(2)? as u64,
+        })
+    })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 pub fn add_watch(c: &Connection, chain: u64, address: &[u8; 20], from_block: u64, origin: &str, label: &str) -> Result<bool> {
     let n = c.execute(
         "INSERT OR IGNORE INTO watch (chain_id, address, from_block, covered_to, origin, label, added_at) VALUES (?,?,?,?,?,?,?)",
-        params![chain as i64, &address[..], from_block as i64, from_block.saturating_sub(1) as i64, origin, label, now()],
+        params![
+            chain as i64,
+            &address[..],
+            from_block as i64,
+            from_block.saturating_sub(1) as i64,
+            origin,
+            label,
+            now()
+        ],
     )?;
     Ok(n > 0)
 }
@@ -248,9 +286,18 @@ pub fn insert_logs(c: &Connection, chain: u64, logs: &[Log]) -> Result<usize> {
 pub fn commit_follow(c: &mut Connection, chain: u64, logs: &[Log], old_head: u64, head: u64, head_hash: &[u8; 32]) -> Result<()> {
     let tx = c.transaction()?;
     insert_logs(&tx, chain, logs)?;
-    tx.execute("UPDATE chain SET head_num = ?, head_hash = ?, updated_at = ? WHERE chain_id = ?", params![head as i64, &head_hash[..], now(), chain as i64])?;
-    tx.execute("UPDATE watch SET covered_to = ? WHERE chain_id = ? AND covered_to = ?", params![head as i64, chain as i64, old_head as i64])?;
-    tx.execute("UPDATE sig SET covered_to = ? WHERE chain_id = ? AND covered_to = ?", params![head as i64, chain as i64, old_head as i64])?;
+    tx.execute(
+        "UPDATE chain SET head_num = ?, head_hash = ?, updated_at = ? WHERE chain_id = ?",
+        params![head as i64, &head_hash[..], now(), chain as i64],
+    )?;
+    tx.execute(
+        "UPDATE watch SET covered_to = ? WHERE chain_id = ? AND covered_to = ?",
+        params![head as i64, chain as i64, old_head as i64],
+    )?;
+    tx.execute(
+        "UPDATE sig SET covered_to = ? WHERE chain_id = ? AND covered_to = ?",
+        params![head as i64, chain as i64, old_head as i64],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -278,7 +325,10 @@ pub fn commit_backfill(c: &mut Connection, chain: u64, logs: &[Log], keys: &Keys
 }
 
 pub fn set_final(c: &Connection, chain: u64, num: u64, hash: &[u8; 32]) -> Result<()> {
-    c.execute("UPDATE chain SET final_num = ?, final_hash = ? WHERE chain_id = ?", params![num as i64, &hash[..], chain as i64])?;
+    c.execute(
+        "UPDATE chain SET final_num = ?, final_hash = ? WHERE chain_id = ?",
+        params![num as i64, &hash[..], chain as i64],
+    )?;
     Ok(())
 }
 
@@ -286,11 +336,23 @@ pub fn set_final(c: &Connection, chain: u64, num: u64, hash: &[u8; 32]) -> Resul
 pub fn rollback(c: &mut Connection, chain: u64, to: u64, to_hash: &[u8; 32]) -> Result<usize> {
     let tx = c.transaction()?;
     let n = tx.execute("DELETE FROM log WHERE chain_id = ? AND block_num > ?", params![chain as i64, to as i64])?;
-    tx.execute("DELETE FROM watch WHERE chain_id = ? AND origin = 'code' AND from_block > ?", params![chain as i64, to as i64])?;
+    tx.execute(
+        "DELETE FROM watch WHERE chain_id = ? AND origin = 'code' AND from_block > ?",
+        params![chain as i64, to as i64],
+    )?;
     tx.execute("DELETE FROM emitter WHERE chain_id = ? AND first_block > ?", params![chain as i64, to as i64])?;
-    tx.execute("UPDATE watch SET covered_to = ? WHERE chain_id = ? AND covered_to > ?", params![to as i64, chain as i64, to as i64])?;
-    tx.execute("UPDATE sig SET covered_to = ? WHERE chain_id = ? AND covered_to > ?", params![to as i64, chain as i64, to as i64])?;
-    tx.execute("UPDATE chain SET head_num = ?, head_hash = ?, updated_at = ? WHERE chain_id = ?", params![to as i64, &to_hash[..], now(), chain as i64])?;
+    tx.execute(
+        "UPDATE watch SET covered_to = ? WHERE chain_id = ? AND covered_to > ?",
+        params![to as i64, chain as i64, to as i64],
+    )?;
+    tx.execute(
+        "UPDATE sig SET covered_to = ? WHERE chain_id = ? AND covered_to > ?",
+        params![to as i64, chain as i64, to as i64],
+    )?;
+    tx.execute(
+        "UPDATE chain SET head_num = ?, head_hash = ?, updated_at = ? WHERE chain_id = ?",
+        params![to as i64, &to_hash[..], now(), chain as i64],
+    )?;
     tx.commit()?;
     Ok(n)
 }
@@ -309,12 +371,19 @@ pub fn add_emitter(c: &Connection, chain: u64, address: &[u8; 20], code_hash: &[
 }
 
 pub fn audit(c: &Connection, chain: u64, kind: &str, detail: &str) -> Result<()> {
-    c.execute("INSERT INTO audit (at, chain_id, kind, detail) VALUES (?,?,?,?)", params![now(), chain as i64, kind, detail])?;
+    c.execute(
+        "INSERT INTO audit (at, chain_id, kind, detail) VALUES (?,?,?,?)",
+        params![now(), chain as i64, kind, detail],
+    )?;
     Ok(())
 }
 
 pub fn count_logs(c: &Connection, chain: u64) -> Result<u64> {
-    Ok(c.query_row("SELECT count(*) FROM log INDEXED BY log_a WHERE chain_id = ?", [chain as i64], |r| r.get::<_, i64>(0))? as u64)
+    Ok(
+        c.query_row("SELECT count(*) FROM log INDEXED BY log_a WHERE chain_id = ?", [chain as i64], |r| {
+            r.get::<_, i64>(0)
+        })? as u64,
+    )
 }
 
 // ------------------------------------------------------------------ queries
@@ -462,14 +531,78 @@ mod tests {
         let a = [1u8; 20];
         let t = [2u8; 32];
         let shapes: Vec<(Filter, &str)> = vec![
-            (Filter { addresses: vec![a], topics: vec![], from: 0, to: 10 }, "log_a"),
-            (Filter { addresses: vec![a], topics: vec![Some(vec![t])], from: 0, to: 10 }, "log_at0"),
-            (Filter { addresses: vec![a], topics: vec![Some(vec![t]), Some(vec![t])], from: 0, to: 10 }, "log_at1"),
-            (Filter { addresses: vec![a], topics: vec![Some(vec![t]), None, Some(vec![t])], from: 0, to: 10 }, "log_at2"),
-            (Filter { addresses: vec![], topics: vec![Some(vec![t])], from: 0, to: 10 }, "log_s0"),
-            (Filter { addresses: vec![], topics: vec![Some(vec![t]), Some(vec![t])], from: 0, to: 10 }, "log_s1"),
-            (Filter { addresses: vec![], topics: vec![Some(vec![t]), None, Some(vec![t])], from: 0, to: 10 }, "log_s2"),
-            (Filter { addresses: vec![], topics: vec![Some(vec![t]), None, None, Some(vec![t, [3u8; 32]])], from: 0, to: 10 }, "log_s3"),
+            (
+                Filter {
+                    addresses: vec![a],
+                    topics: vec![],
+                    from: 0,
+                    to: 10,
+                },
+                "log_a",
+            ),
+            (
+                Filter {
+                    addresses: vec![a],
+                    topics: vec![Some(vec![t])],
+                    from: 0,
+                    to: 10,
+                },
+                "log_at0",
+            ),
+            (
+                Filter {
+                    addresses: vec![a],
+                    topics: vec![Some(vec![t]), Some(vec![t])],
+                    from: 0,
+                    to: 10,
+                },
+                "log_at1",
+            ),
+            (
+                Filter {
+                    addresses: vec![a],
+                    topics: vec![Some(vec![t]), None, Some(vec![t])],
+                    from: 0,
+                    to: 10,
+                },
+                "log_at2",
+            ),
+            (
+                Filter {
+                    addresses: vec![],
+                    topics: vec![Some(vec![t])],
+                    from: 0,
+                    to: 10,
+                },
+                "log_s0",
+            ),
+            (
+                Filter {
+                    addresses: vec![],
+                    topics: vec![Some(vec![t]), Some(vec![t])],
+                    from: 0,
+                    to: 10,
+                },
+                "log_s1",
+            ),
+            (
+                Filter {
+                    addresses: vec![],
+                    topics: vec![Some(vec![t]), None, Some(vec![t])],
+                    from: 0,
+                    to: 10,
+                },
+                "log_s2",
+            ),
+            (
+                Filter {
+                    addresses: vec![],
+                    topics: vec![Some(vec![t]), None, None, Some(vec![t, [3u8; 32]])],
+                    from: 0,
+                    to: 10,
+                },
+                "log_s3",
+            ),
         ];
         for (f, want) in shapes {
             let plan = explain(&c, 1, &f).unwrap();
