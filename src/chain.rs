@@ -562,6 +562,75 @@ impl Chain {
         Ok(lo)
     }
 
+    // ------------------------------------------------------------ reconcile
+
+    /// Every few hours, read the newly finalized stretch again from another upstream and
+    /// compare it with the index. A difference raises an alarm; nothing is rewritten.
+    pub async fn reconcile(self: Arc<Self>) {
+        let mut done_to = self.cov.read().unwrap().final_num;
+        loop {
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            if self.stopped() {
+                return;
+            }
+            if self.main.list.len() < 2 {
+                continue;
+            }
+            let fin = self.cov.read().unwrap().final_num;
+            if fin <= done_to {
+                continue;
+            }
+            match self.reconcile_range(done_to + 1, fin).await {
+                Ok(None) => done_to = fin,
+                Ok(Some(diff)) => {
+                    let id = self.id;
+                    let d2 = diff.clone();
+                    let _ = self.store.write(move |c| db::audit(c, id, "reconcile", &d2)).await;
+                    self.alarms.raise(&format!("reconcile-{id}"), &format!("chain {id}: {diff}")).await;
+                    done_to = fin;
+                }
+                Err(e) => tracing::warn!(chain = self.id, "reconcile: {e}"),
+            }
+        }
+    }
+
+    async fn reconcile_range(self: &Arc<Self>, from: u64, to: u64) -> Result<Option<String>, String> {
+        let cur = self.main.current_index();
+        let other = (cur + 1) % self.main.list.len();
+        let single = UpstreamSet::new(vec![self.main.list[other].clone()]);
+        let (addrs, topics): (Vec<[u8; 20]>, Vec<[u8; 32]>) = {
+            let c = self.cov.read().unwrap();
+            (c.watch.iter().filter(|(_, (_, cov))| *cov >= to).map(|(k, _)| *k).collect(), c.sigs.iter().filter(|(_, cov)| **cov >= to).map(|(k, _)| *k).collect())
+        };
+        let mut checks: Vec<(Keys, Filter)> = Vec::new();
+        for chunk in addrs.chunks(MAX_KEYS) {
+            checks.push((Keys::Addresses(chunk.to_vec()), Filter { addresses: chunk.to_vec(), topics: vec![], from, to }));
+        }
+        if !topics.is_empty() {
+            checks.push((Keys::Topics(topics.clone()), Filter { addresses: vec![], topics: vec![Some(topics)], from, to }));
+        }
+        for (keys, f) in checks {
+            let theirs = fetch_range(&self.client, &single, &keys, from, to).await?;
+            let id = self.id;
+            let mine = match self.store.read(move |c| db::query(c, id, &f)).await.map_err(|e| e.to_string())? {
+                db::QueryOut::Rows(r) => r,
+                db::QueryOut::TooMany => return Ok(None),
+            };
+            let mut theirs = theirs;
+            dedup(&mut theirs);
+            let strip = |v: &[Log]| v.iter().map(|l| Log { block_ts: None, ..l.clone() }).collect::<Vec<_>>();
+            if strip(&mine) != strip(&theirs) {
+                return Ok(Some(format!(
+                    "blocks {from}..{to}: the index holds {} logs, {} answered {}",
+                    mine.len(),
+                    self.main.list[other].host,
+                    theirs.len()
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     // ------------------------------------------------------------ admin
 
     pub async fn add_address(self: &Arc<Self>, addr: [u8; 20], from: u64, label: String) -> Result<bool> {

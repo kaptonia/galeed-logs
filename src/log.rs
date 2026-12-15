@@ -82,21 +82,6 @@ impl Log {
         out.push_str(&hex::quantity(self.log_index));
         out.push_str("\",\"removed\":false}");
     }
-
-    pub fn matches(&self, f: &Filter) -> bool {
-        if !f.addresses.is_empty() && !f.addresses.contains(&self.address) {
-            return false;
-        }
-        for (i, pos) in f.topics.iter().enumerate() {
-            if let Some(vals) = pos {
-                match self.topics.get(i) {
-                    Some(t) if vals.contains(t) => {}
-                    _ => return false,
-                }
-            }
-        }
-        true
-    }
 }
 
 /// Block selector before resolution against the index head.

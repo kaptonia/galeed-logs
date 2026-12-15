@@ -138,6 +138,7 @@ async fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     for c in chains.values() {
         tokio::spawn(c.clone().follow());
         tokio::spawn(c.clone().backfill());
+        tokio::spawn(c.clone().reconcile());
     }
 
     let backup = cfg.backup.clone().map(|b| Arc::new(backup::Backup::new(b, db_path.clone(), cfg.data_dir.clone())));

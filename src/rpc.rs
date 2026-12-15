@@ -241,6 +241,9 @@ async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from:
                 match app.client.raw_logs(&u, filter).await {
                     Ok(mut logs) => {
                         out.append(&mut logs);
+                        if out.len() > db::ROW_CAP {
+                            return Err((-32005, format!("query returns more than {} logs, narrow the range", db::ROW_CAP)));
+                        }
                         chain.forward.settle_on(i);
                         at = end + 1;
                         done = true;

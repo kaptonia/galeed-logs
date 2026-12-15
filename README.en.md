@@ -117,6 +117,7 @@ With `[alarm]` set, these conditions send a JSON POST (`{"text": …, "content":
 - a chain has a single upstream;
 - the data disk is fuller than `disk_percent`;
 - more than 100 wide queries outside the index were refused in an hour;
+- every 6 hours another upstream reads the newly finalized stretch again and it differs from the index;
 - the daily backup failed.
 
 A dead service cannot report itself; point an external probe (UptimeRobot, say) at `/health` every minute. It answers 503 when a chain has stopped or lags.
@@ -138,7 +139,7 @@ On `127.0.0.1:8546` only:
 - **Shape checks before storing:** every log has its 8 compared fields well formed, lies inside the asked range, matches the asked addresses or signatures, and has a unique index within its block. A failing segment is dropped and fetched again from the next upstream.
 - **Reorgs:** every round checks the new block's parent hash against the stored head. On a mismatch it rolls back to the last finalized block and fetches again. If the finalized block itself no longer matches, following stops and an alarm goes out.
 - **Fresh tail:** when a query's `toBlock` is above the indexed head, the service runs a round first and waits up to 5 seconds; if it still cannot reach the block it answers `header not found`, as geth does for blocks not yet produced.
-- **Single source:** each stretch of history comes from one upstream. If that upstream leaves out a log while answering in the right shape, the service cannot tell. In the apps, logs mostly serve as an index and contract contents are read from public nodes and compared; for contracts that only emit events and keep no state (the Galeed and Zikaron registries), a missing log has nothing to be checked against. Several services run by different people, all in the apps' endpoint lists, turn this layer into a comparison as well.
+- **Single source:** each stretch of history comes from one upstream. If that upstream leaves out a log while answering in the right shape, storing cannot tell; on chains with two or more upstreams, another upstream reads the newly finalized stretch again every 6 hours and a difference raises an alarm. In the apps, logs mostly serve as an index and contract contents are read from public nodes and compared; for contracts that only emit events and keep no state (the Galeed and Zikaron registries), a missing log has nothing to be checked against. Several services run by different people, all in the apps' endpoint lists, turn this layer into a comparison as well.
 
 ## Resources
 

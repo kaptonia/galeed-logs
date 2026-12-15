@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
@@ -101,7 +101,6 @@ pub struct SigRow {
 }
 
 pub struct Store {
-    pub path: PathBuf,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
     reader_slots: Semaphore,
@@ -135,7 +134,7 @@ impl Store {
             r.pragma_update(None, "cache_size", -32768)?;
             rs.push(r);
         }
-        Ok(Arc::new(Store { path: path.to_path_buf(), writer: Mutex::new(w), readers: Mutex::new(rs), reader_slots: Semaphore::new(readers) }))
+        Ok(Arc::new(Store { writer: Mutex::new(w), readers: Mutex::new(rs), reader_slots: Semaphore::new(readers) }))
     }
 
     /// Run `f` on the writer connection on a blocking thread.
@@ -443,6 +442,7 @@ pub fn snapshot(path: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn store() -> (Arc<Store>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("galeed-logs-db-{}-{}", std::process::id(), rand_suffix()));
