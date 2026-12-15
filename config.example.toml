@@ -1,0 +1,102 @@
+# galeed-logs configuration.
+#
+# Any string written as "env:NAME" is read from the environment variable NAME. Use this
+# for tokens, bucket keys, webhook URLs and upstream URLs that carry an API key, and keep
+# the values in an environment file (see deploy/galeed-logs.env.example).
+
+# Where the JSON-RPC interface listens. Behind a tunnel or reverse proxy keep it on
+# loopback; on your own computer 127.0.0.1 is what you want too.
+listen = "127.0.0.1:8545"
+
+# The admin interface (list and add watched contracts, take a backup now). Loopback only.
+admin_listen = "127.0.0.1:8546"
+
+# Database and local backups live here.
+data_dir = "/var/lib/galeed-logs"
+
+# Access tokens. Leave empty to serve everyone at /<chain id>; with tokens, requests
+# must use /<token>/<chain id>.
+tokens = []
+# tokens = ["env:GALEED_LOGS_TOKEN"]
+
+# Collection rules: "builtin" uses the Galeed family rules compiled into the binary
+# (rules/galeed.toml in the source). Point it at your own file to change them.
+rules = "builtin"
+
+# Each chain lists its upstream JSON-RPC nodes in order of preference. max_blocks is the
+# widest block span the node answers in one eth_getLogs (default 10000); the service
+# narrows on its own when a node refuses, so a rough value is fine.
+#
+# Backfill reads each chain from its start block, so the first upstreams must keep full
+# history (an archive or a node with full logs). Nodes that keep only recent blocks are
+# still useful further down the list for following the head.
+
+[[chain]]
+id = 1
+upstreams = [
+  "https://rpc.mevblocker.io",
+  { url = "https://mainnet.gateway.tenderly.co", max_blocks = 1500 },
+  "https://ethereum-rpc.publicnode.com",
+]
+
+[[chain]]
+id = 10
+upstreams = [
+  "https://mainnet.optimism.io",
+  { url = "https://optimism.gateway.tenderly.co", max_blocks = 9000 },
+  "https://optimism-rpc.publicnode.com",
+]
+
+[[chain]]
+id = 8453
+upstreams = [
+  "https://base.gateway.tenderly.co",
+  # A second Base upstream with full logs is strongly advised, for example a paid node:
+  # "env:BASE_RPC_URL",
+]
+
+[[chain]]
+id = 11155111
+upstreams = [
+  "https://rpc.sepolia.ethpandaops.io",
+  { url = "https://sepolia.gateway.tenderly.co", max_blocks = 1400 },
+  "https://ethereum-sepolia-rpc.publicnode.com",
+]
+
+[[chain]]
+id = 11155420
+upstreams = [
+  "https://sepolia.optimism.io",
+  { url = "https://optimism-sepolia.gateway.tenderly.co", max_blocks = 9000 },
+  "https://optimism-sepolia-rpc.publicnode.com",
+]
+
+# Optional per chain:
+#   archive  = [...]   upstreams for bisecting a contract's birth block (need archive state)
+#   forward  = [...]   upstreams for log queries outside the index
+#   poll_ms  = 1000    head poll interval
+#   start_block = N    start of event-signature collection (needed for chains without
+#                      fixed contracts in the rules)
+
+# Daily snapshot. Without [backup.s3] the snapshot stays in data_dir/backup only.
+# [backup]
+# at = "03:30"          # UTC
+# keep_daily = 7
+# keep_weekly = 12
+# zstd_level = 3
+#
+# [backup.s3]           # Cloudflare R2, Backblaze B2, MinIO, AWS S3 ...
+# endpoint = "env:GALEED_LOGS_S3_ENDPOINT"     # e.g. https://<account>.r2.cloudflarestorage.com
+# bucket = "env:GALEED_LOGS_S3_BUCKET"
+# region = "auto"
+# access_key = "env:GALEED_LOGS_S3_ACCESS_KEY"
+# secret_key = "env:GALEED_LOGS_S3_SECRET_KEY"
+# prefix = ""
+
+# Alarms: a JSON POST {"text": ..., "content": ...} to a webhook. Slack and Discord
+# webhooks and Telegram's https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>
+# all accept it. Each condition is sent at most once an hour.
+# [alarm]
+# webhook = "env:GALEED_LOGS_WEBHOOK"
+# lag_seconds = 60
+# disk_percent = 80

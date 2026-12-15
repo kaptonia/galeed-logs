@@ -1,0 +1,32 @@
+[package]
+name = "galeed-logs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A self-hostable log index for the Galeed family: answers eth_getLogs over whole history in one request."
+license = "MIT"
+repository = "https://github.com/kaptonia/galeed-logs"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rusty-s3 = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-keccak = { version = "2", features = ["keccak"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs", "net"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+zstd = "0.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

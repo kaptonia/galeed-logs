@@ -1,0 +1,121 @@
+# Collection rules for the Galeed family (Galeed, Zikaron, Eravon).
+#
+# Three kinds of rule decide what goes into the index:
+#
+#   [[contract]]  a fixed contract: every log it emits is kept, from its deploy block.
+#   [[event]]     an event signature: every log with this topic0 is kept, whoever emits it,
+#                 from the chain's start block (the earliest deploy block of that chain).
+#   [[class]]     a code class: an emitter of a listed event whose runtime code hash is in
+#                 the class is promoted to a watched contract, and all its logs are kept.
+#
+# Deploy blocks are the blocks where the contract's code first appears
+# (eth_getCode is empty at block N-1 and present at block N).
+
+# ---------------------------------------------------------------- fixed contracts
+
+[[contract]]
+name = "galeed-registry"
+address = "0x5dA2894FC5260832330305f50F948401b3C904d8"
+deploy = { 11155111 = 11936067, 11155420 = 52436772, 1 = 26496122, 10 = 160086536 }
+
+[[contract]]
+name = "succession-book"
+address = "0x3dB7c505dd25361F1A66f6c5Bd96b48df27f668c"
+deploy = { 11155111 = 11998635, 11155420 = 52436766, 1 = 26387027, 10 = 159372716 }
+
+[[contract]]
+name = "zikaron-registry-sepolia"
+address = "0xC29410B882c4C3b77e33659d2f06ac563e7B08a3"
+deploy = { 11155111 = 11715660 }
+
+[[contract]]
+name = "zikaron-revocation-sepolia"
+address = "0x506E536d4b463f48BB053Fe7C3DF265BC21B02Fe"
+deploy = { 11155111 = 12101379 }
+
+[[contract]]
+name = "zikaron-registry"
+address = "0x36Ea8A857a5FE813429d4D9947000C644A88809A"
+deploy = { 11155420 = 52436763, 1 = 26087229, 10 = 157735914, 8453 = 52140621 }
+
+[[contract]]
+name = "zikaron-revocation"
+address = "0x0Af771f809358FcC2afd13Bdff98fb7cd6c9Fe42"
+deploy = { 11155420 = 52436769, 1 = 26387028, 10 = 159372720 }
+
+[[contract]]
+name = "eravon-board"
+address = "0x62D4040839c4d4b9480f0Fb60028b257acEf6420"
+deploy = { 11155111 = 12010682, 11155420 = 52436780, 1 = 26496127, 10 = 160086552 }
+
+[[contract]]
+name = "eravon-panel"
+address = "0x4eD1d231cD27a84517F183f1455188713dbD06d1"
+deploy = { 11155111 = 12010697, 11155420 = 52436777, 1 = 26496126, 10 = 160086544 }
+
+[[contract]]
+name = "eravon-logic"
+address = "0x63c2C2a4b21Ad15d68F2A42e746feDB1D8470875"
+deploy = { 11155111 = 12010705, 11155420 = 52436783, 1 = 26496128, 10 = 160086565 }
+
+[[contract]]
+name = "eravon-verifier"
+address = "0x86e73507BB79c888C968Fe7eF733688957af18aF"
+deploy = { 11155111 = 12010701, 11155420 = 52436774, 1 = 26496124, 10 = 160086540 }
+
+[[contract]]
+name = "eravon-logic-trial"
+address = "0x092d6f5B8078441958cD165919041e3AeEA01Bca"
+deploy = { 11155111 = 12010691 }
+
+[[contract]]
+name = "eravon-reference-instance"
+address = "0x72ea31c03fb59041f6a4a2cf8505cf651d3324c6"
+deploy = { 11155111 = 12014285 }
+
+# ---------------------------------------------------------------- event signatures
+
+[[event]]
+signature = "Anchored(address,bytes32)"
+
+[[event]]
+signature = "Anchored(address,bytes32,bytes)"
+
+[[event]]
+signature = "Seated(address,bytes32,uint64)"
+
+[[event]]
+signature = "Committed(bytes32,address,bytes32)"
+
+[[event]]
+signature = "Opened(bytes32,address,address,address,uint256,bytes32)"
+
+[[event]]
+signature = "Posted(address,bytes32,bytes32,bytes)"
+
+[[event]]
+signature = "Engaged(address,bytes32,uint256,address,address[],bytes32[],bytes32,uint64,address,bytes32)"
+
+[[event]]
+signature = "Engaged(address,bytes32,uint256,address[],bytes32[],bytes32,uint64)"
+
+[[event]]
+signature = "Founded(bytes32,uint256,uint256,uint256,address,address)"
+
+# ---------------------------------------------------------------- code classes
+
+# Eravon order instances: EIP-1167 proxies to a logic contract. Each instance emits
+# Opened in the transaction that deploys it, so its first log marks its birth block.
+[[class]]
+name = "eravon-instance"
+via = ["Opened(bytes32,address,address,address,uint256,bytes32)"]
+eip1167 = ["0x63c2C2a4b21Ad15d68F2A42e746feDB1D8470875", "0x092d6f5B8078441958cD165919041e3AeEA01Bca"]
+birth = "first-log"
+
+# Companies: proxies whose runtime code hash is fixed. The birth block is found by
+# bisecting eth_getCode on an archive upstream.
+[[class]]
+name = "company"
+via = ["Founded(bytes32,uint256,uint256,uint256,address,address)"]
+code_hashes = ["0xd835290ef8e1e5d59fb0272ad79e6bc1ee710c1dcc1050874678e75a666bde6e"]
+birth = "bisect"

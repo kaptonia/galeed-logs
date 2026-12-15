@@ -1,0 +1,29 @@
+[Unit]
+Description=galeed-logs log index
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=galeed-logs
+Group=galeed-logs
+EnvironmentFile=-/etc/galeed-logs/galeed-logs.env
+ExecStart=/usr/local/bin/galeed-logs --config /etc/galeed-logs/config.toml run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/galeed-logs
+
+[Install]
+WantedBy=multi-user.target

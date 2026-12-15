@@ -1,0 +1,396 @@
+//! The public JSON-RPC interface, /health, and the loopback admin interface.
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::chain::Chain;
+use crate::db::{self, QueryOut, Store};
+use crate::hex;
+use crate::log::{BlockRef, Filter, Request};
+use crate::upstream::{Client, UpErr};
+
+/// Widest span forwarded for logs outside the index.
+pub const FORWARD_SPAN: u64 = 200_000;
+/// How long a query waits for the head to reach its toBlock.
+const TAIL_WAIT: Duration = Duration::from_secs(5);
+
+pub struct App {
+    pub chains: BTreeMap<u64, Arc<Chain>>,
+    pub store: Arc<Store>,
+    pub client: Client,
+    pub tokens: Vec<String>,
+    pub started: Instant,
+    pub lag_alarm: u64,
+    pub forward_refused: AtomicU64,
+    pub backup: Option<Arc<crate::backup::Backup>>,
+}
+
+pub fn public_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/{a}", post(rpc_one))
+        .route("/{a}/{b}", post(rpc_two))
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true))
+        .with_state(app)
+}
+
+pub fn admin_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/admin/watch", get(admin_list).post(admin_add))
+        .route("/admin/backup", post(admin_backup))
+        .route("/admin/explain", post(admin_explain))
+        .with_state(app)
+}
+
+fn json_response(status: StatusCode, body: String) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+async fn rpc_one(State(app): State<Arc<App>>, Path(a): Path<String>, body: Bytes) -> Response {
+    if !app.tokens.is_empty() {
+        return json_response(StatusCode::NOT_FOUND, r#"{"error":"use /<token>/<chain id>"}"#.into());
+    }
+    serve(app, &a, body).await
+}
+
+async fn rpc_two(State(app): State<Arc<App>>, Path((a, b)): Path<(String, String)>, body: Bytes) -> Response {
+    if app.tokens.is_empty() || !app.tokens.iter().any(|t| t == &a) {
+        return json_response(StatusCode::NOT_FOUND, r#"{"error":"unknown path"}"#.into());
+    }
+    serve(app, &b, body).await
+}
+
+async fn serve(app: Arc<App>, chain: &str, body: Bytes) -> Response {
+    let Some(chain) = chain.parse::<u64>().ok().and_then(|id| app.chains.get(&id).cloned()) else {
+        return json_response(StatusCode::NOT_FOUND, r#"{"error":"unknown chain"}"#.into());
+    };
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_response(StatusCode::OK, err_json(&Value::Null, -32700, "parse error")),
+    };
+    match v {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return json_response(StatusCode::OK, err_json(&Value::Null, -32600, "empty batch"));
+            }
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&one(&app, &chain, item).await);
+            }
+            out.push(']');
+            json_response(StatusCode::OK, out)
+        }
+        item => json_response(StatusCode::OK, one(&app, &chain, &item).await),
+    }
+}
+
+fn err_json(id: &Value, code: i64, message: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
+}
+
+fn ok_raw(id: &Value, result: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", id, result)
+}
+
+async fn one(app: &Arc<App>, chain: &Arc<Chain>, item: &Value) -> String {
+    let id = item.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = item.get("method").and_then(Value::as_str) else {
+        return err_json(&id, -32600, "invalid request");
+    };
+    let params = item.get("params").cloned().unwrap_or(Value::Array(vec![]));
+    match method {
+        "eth_chainId" => ok_raw(&id, &format!("\"{}\"", hex::quantity(chain.id))),
+        "eth_blockNumber" => {
+            let h = chain.cov.read().unwrap().head;
+            ok_raw(&id, &format!("\"{}\"", hex::quantity(h)))
+        }
+        "eth_getLogs" => match get_logs(app, chain, &params).await {
+            Ok(body) => ok_raw(&id, &body),
+            Err((code, msg)) => err_json(&id, code, &msg),
+        },
+        _ => err_json(&id, -32601, "galeed-logs answers eth_getLogs, eth_blockNumber and eth_chainId only"),
+    }
+}
+
+type RpcErr = (i64, String);
+
+async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<String, RpcErr> {
+    let req = Request::parse(params).map_err(|e| (-32602, e))?;
+    if req.matches_nothing() {
+        return Ok("[]".into());
+    }
+    if req.block_hash.is_some() {
+        let filter = params.as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
+        let logs = forward_one(app, chain, filter).await?;
+        return Ok(Value::Array(logs).to_string());
+    }
+    let (head, fin) = {
+        let c = chain.cov.read().unwrap();
+        (c.head, c.final_num)
+    };
+    let resolve = |b: BlockRef| match b {
+        BlockRef::Number(n) => n,
+        BlockRef::Latest => head,
+        BlockRef::Finalized => fin,
+        BlockRef::Earliest => 0,
+    };
+    let from = resolve(req.from);
+    let to = resolve(req.to);
+    if from > to {
+        return Err((-32602, "invalid block range params".into()));
+    }
+    let mut f = Filter { addresses: req.addresses.clone(), topics: req.topics.clone(), from, to };
+
+    // Would the index answer this filter once the head reaches `to`?
+    let indexed_at_head = {
+        let c = chain.cov.read().unwrap();
+        let probe = Filter { to: c.head, from: f.from.min(c.head), ..f.clone() };
+        c.answers(&probe)
+    };
+    if to > head && indexed_at_head {
+        let deadline = Instant::now() + TAIL_WAIT;
+        loop {
+            chain.wake_follow.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if chain.cov.read().unwrap().head >= to {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err((-32000, "header not found".into()));
+            }
+        }
+    }
+    let answers = chain.cov.read().unwrap().answers(&f);
+    if answers {
+        let id = chain.id;
+        let q = f.clone();
+        let out = app.store.read(move |c| db::query(c, id, &q)).await.map_err(|e| (-32603, format!("internal error: {e}")))?;
+        return match out {
+            QueryOut::Rows(rows) => {
+                let mut s = String::with_capacity(rows.len() * 600 + 2);
+                s.push('[');
+                for (i, l) in rows.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    l.write_json(&mut s);
+                }
+                s.push(']');
+                Ok(s)
+            }
+            QueryOut::TooMany => Err((-32005, format!("query returns more than {} logs, narrow the range", db::ROW_CAP))),
+        };
+    }
+    // Outside the index: forward to the chain's upstreams.
+    if f.to - f.from + 1 > FORWARD_SPAN {
+        app.forward_refused.fetch_add(1, Ordering::Relaxed);
+        return Err((-32005, format!("logs outside the galeed-logs index are served at most {FORWARD_SPAN} blocks per request")));
+    }
+    f.addresses.sort();
+    let logs = forward_range(app, chain, params, f.from, f.to).await?;
+    Ok(Value::Array(logs).to_string())
+}
+
+async fn forward_one(app: &Arc<App>, chain: &Arc<Chain>, filter: Value) -> Result<Vec<Value>, RpcErr> {
+    let client = app.client.clone();
+    crate::upstream::first_ok(&chain.forward, move |u| {
+        let client = client.clone();
+        let filter = filter.clone();
+        async move { client.raw_logs(&u, filter).await }
+    })
+    .await
+    .map_err(|e| (-32000, format!("upstream: {e}")))
+}
+
+/// Forward a filter over `[from, to]`, cut to the upstream width, results concatenated.
+async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from: u64, to: u64) -> Result<Vec<Value>, RpcErr> {
+    let base = params.as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
+    let mut out = Vec::new();
+    let mut at = from;
+    let mut calls = 0;
+    while at <= to {
+        let mut done = false;
+        let mut errors = Vec::new();
+        'ups: for i in chain.forward.order() {
+            let u = chain.forward.list[i].clone();
+            let mut waits = [300u64, 900].into_iter();
+            loop {
+                calls += 1;
+                if calls > 80 {
+                    return Err((-32005, "too many upstream calls for this range, narrow it".into()));
+                }
+                let end = to.min(at + u.width() - 1);
+                let mut filter = base.clone();
+                if let Some(o) = filter.as_object_mut() {
+                    o.insert("fromBlock".into(), Value::String(hex::quantity(at)));
+                    o.insert("toBlock".into(), Value::String(hex::quantity(end)));
+                }
+                match app.client.raw_logs(&u, filter).await {
+                    Ok(mut logs) => {
+                        out.append(&mut logs);
+                        chain.forward.settle_on(i);
+                        at = end + 1;
+                        done = true;
+                        break 'ups;
+                    }
+                    Err(UpErr::TooWide(m)) => {
+                        if u.width() == 1 {
+                            errors.push(m);
+                            continue 'ups;
+                        }
+                        u.narrow();
+                    }
+                    Err(UpErr::RateLimited(m)) => match waits.next() {
+                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                        None => {
+                            errors.push(m);
+                            continue 'ups;
+                        }
+                    },
+                    Err(UpErr::Failed(m)) => {
+                        errors.push(m);
+                        continue 'ups;
+                    }
+                }
+            }
+        }
+        if !done {
+            return Err((-32000, format!("upstream: {}", errors.join("; "))));
+        }
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ health
+
+async fn health(State(app): State<Arc<App>>) -> Response {
+    let mut chains = Vec::new();
+    let mut ok = true;
+    for (id, c) in &app.chains {
+        let (head, fin, nwatch, nsig) = {
+            let cov = c.cov.read().unwrap();
+            (cov.head, cov.final_num, cov.watch.len(), cov.sigs.len())
+        };
+        let st = c.status.lock().unwrap().clone();
+        let behind = st.behind_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        if st.halted.is_some() || behind > app.lag_alarm {
+            ok = false;
+        }
+        chains.push(json!({
+            "chain": id,
+            "head": head,
+            "upstream_head": st.upstream_head,
+            "behind_seconds": behind,
+            "finalized": fin,
+            "upstream": c.main.current().host,
+            "contracts": nwatch,
+            "signatures": nsig,
+            "backfilling": st.lagging_entries,
+            "last_error": st.last_error,
+            "halted": st.halted,
+        }));
+    }
+    let body = json!({
+        "ok": ok,
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_seconds": app.started.elapsed().as_secs(),
+        "chains": chains,
+    });
+    json_response(if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, body.to_string())
+}
+
+// ------------------------------------------------------------------ admin
+
+#[derive(Deserialize)]
+struct ChainQ {
+    chain: u64,
+}
+
+async fn admin_list(State(app): State<Arc<App>>, Query(q): Query<ChainQ>) -> Response {
+    let Some(c) = app.chains.get(&q.chain).cloned() else {
+        return json_response(StatusCode::NOT_FOUND, r#"{"error":"unknown chain"}"#.into());
+    };
+    let id = q.chain;
+    let rows = app.store.read(move |c| Ok((db::load_watch(c, id)?, db::load_sigs(c, id)?, db::count_logs(c, id)?))).await;
+    match rows {
+        Ok((watch, sigs, n)) => {
+            let head = c.cov.read().unwrap().head;
+            let body = json!({
+                "chain": id,
+                "head": head,
+                "logs": n,
+                "contracts": watch.iter().map(|w| json!({"address": hex::encode(&w.address), "label": w.label, "origin": w.origin, "from": w.from_block, "covered_to": w.covered_to})).collect::<Vec<_>>(),
+                "signatures": sigs.iter().map(|s| json!({"topic0": hex::encode(&s.topic0), "signature": s.label, "covered_to": s.covered_to})).collect::<Vec<_>>(),
+            });
+            json_response(StatusCode::OK, body.to_string())
+        }
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}).to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddReq {
+    chain: u64,
+    address: Option<String>,
+    from: Option<u64>,
+    label: Option<String>,
+    signature: Option<String>,
+}
+
+async fn admin_add(State(app): State<Arc<App>>, Json(r): Json<AddReq>) -> Response {
+    let Some(c) = app.chains.get(&r.chain).cloned() else {
+        return json_response(StatusCode::NOT_FOUND, r#"{"error":"unknown chain"}"#.into());
+    };
+    let res = match (&r.address, &r.signature) {
+        (Some(a), None) => match hex::fixed::<20>(a) {
+            Some(addr) => c.add_address(addr, r.from.unwrap_or(0), r.label.clone().unwrap_or_else(|| "admin".into())).await,
+            None => return json_response(StatusCode::BAD_REQUEST, r#"{"error":"bad address"}"#.into()),
+        },
+        (None, Some(s)) => c.add_signature(s.clone()).await,
+        _ => return json_response(StatusCode::BAD_REQUEST, r#"{"error":"give address (with from) or signature"}"#.into()),
+    };
+    match res {
+        Ok(added) => json_response(StatusCode::OK, json!({"added": added}).to_string()),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}).to_string()),
+    }
+}
+
+async fn admin_backup(State(app): State<Arc<App>>) -> Response {
+    let Some(b) = app.backup.clone() else {
+        return json_response(StatusCode::BAD_REQUEST, r#"{"error":"no [backup] configured"}"#.into());
+    };
+    match b.run().await {
+        Ok(name) => json_response(StatusCode::OK, json!({"snapshot": name}).to_string()),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}).to_string()),
+    }
+}
+
+/// Show the query plan for a filter (to check index use).
+async fn admin_explain(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
+    let chain = v.get("chain").and_then(Value::as_u64).unwrap_or(0);
+    let params = json!([v.get("filter").cloned().unwrap_or(Value::Null)]);
+    let req = match Request::parse(&params) {
+        Ok(r) => r,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e}).to_string()),
+    };
+    let n = |b: BlockRef| if let BlockRef::Number(n) = b { n } else { 0 };
+    let f = Filter { addresses: req.addresses, topics: req.topics, from: n(req.from), to: n(req.to) };
+    let plan = app.store.read(move |c| db::explain(c, chain, &f)).await;
+    match plan {
+        Ok(p) => json_response(StatusCode::OK, json!({"plan": p}).to_string()),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}).to_string()),
+    }
+}

@@ -1,0 +1,149 @@
+# galeed-logs
+
+[中文](README.md)
+
+galeed-logs is the log index shared by the Galeed, Zikaron and Eravon apps. It keeps the on-chain logs those apps read in a local database and answers an `eth_getLogs` over the whole history in one request, so the apps no longer cut every read into the block spans public nodes accept.
+
+Anyone can run a copy on a server or on their own computer and add its address to the apps' endpoint lists. When several unrelated people each run one, the apps get several sources to compare for wide log reads.
+
+## What it answers
+
+Three methods. Everything else gets error `-32601`.
+
+| Method | Answer |
+|---|---|
+| `eth_getLogs` | From the local database inside the collected set; outside it, forwarded to upstream nodes, at most 200,000 blocks per request |
+| `eth_blockNumber` | The indexed head |
+| `eth_chainId` | The chain id |
+
+The service never answers contract state, receipts or transactions. The apps tell sources apart by address; if the service relayed those requests for a public node, the same node would count twice. The apps keep reading them from the public nodes in their endpoint lists and compare.
+
+Logs come back byte-identical to geth: lowercase addresses and hashes, quantities without leading zeros, ordered by (block number, log index), with `removed: false`, and `blockTimestamp` when the upstream gave one. Batches are answered item by item.
+
+## What it collects
+
+The rules live in [`rules/galeed.toml`](rules/galeed.toml) and are compiled into the binary. Three kinds:
+
+- **Fixed contracts:** registries, succession book, board and the like on each chain. All their logs, from the deploy block.
+- **Event signatures:** `Anchored`, `Seated`, `Opened`, `Posted` and others, whoever emits them, from the chain's earliest deploy block. These answer the queries the apps make without an address.
+- **Code classes:** an emitter of one of those events whose runtime code hash is in a class (Eravon order instances, company contracts) becomes a fixed contract, and all its logs are kept from its birth block. New orders need no registration; their first log brings them in.
+
+The service answers raw logs for the question asked. It offers no summaries by emitter or count.
+
+## Run it on your computer
+
+Needs Rust 1.80 or newer.
+
+```sh
+git clone https://github.com/kaptonia/galeed-logs
+cd galeed-logs
+cargo build --release
+cp config.example.toml config.toml      # set data_dir to a local directory
+./target/release/galeed-logs check       # validate the config, ask each upstream for its head
+./target/release/galeed-logs run
+```
+
+On first start it follows each chain from the current head and backfills history in the background. With public nodes the five chains took about half an hour. Watch `http://127.0.0.1:8545/health`; `backfilling` at 0 means done.
+
+Then in each app's network settings add `http://127.0.0.1:8545/<chain id>` to the chain's endpoint list, for example `http://127.0.0.1:8545/11155111` for Sepolia. Keep the public nodes: contract state, receipts and transactions still come from them.
+
+## Deploy on a server
+
+Ubuntu 24.04 as the example. One core, 4 GB of memory and a 50 GB disk are enough to start.
+
+**1. Build** on the server after installing Rust, or build `x86_64-unknown-linux-gnu` elsewhere and copy it over:
+
+```sh
+cargo build --release
+```
+
+**2. Install.**
+
+```sh
+sudo sh deploy/install.sh target/release/galeed-logs
+```
+
+The script creates the system user `galeed-logs`, puts the config in `/etc/galeed-logs/config.toml`, secrets in `/etc/galeed-logs/galeed-logs.env` (mode 0600), data in `/var/lib/galeed-logs`, installs the systemd unit and starts it. Running it again upgrades: new binary, restart, config untouched.
+
+**3. Expose it.** The service listens on `127.0.0.1` by default. Two ways out:
+
+- **Cloudflare Tunnel:** the server dials out, no inbound ports, no exposed origin IP, certificates handled by Cloudflare. Create a tunnel in Cloudflare Zero Trust, point your hostname (say `logs.example.com`) at `http://127.0.0.1:8545`, and install `cloudflared` on the server as instructed. Per-IP rate limits go in Cloudflare's WAF.
+- **Caddy:** automatic HTTPS. Open ports 80 and 443, and in `/etc/caddy/Caddyfile`:
+
+  ```
+  logs.example.com {
+      encode gzip
+      reverse_proxy 127.0.0.1:8545
+  }
+  ```
+
+`/health` can be public; it holds no tokens or addresses. The admin interface listens on `127.0.0.1:8546` only; use it over SSH.
+
+**4. Access tokens (optional).** With `tokens` empty the address is `https://logs.example.com/<chain id>`. With tokens it becomes `https://logs.example.com/<token>/<chain id>` and requests without one get 404. Keep the token in the environment file and write `tokens = ["env:GALEED_LOGS_TOKEN"]`.
+
+## Configuration
+
+Everything is explained in [`config.example.toml`](config.example.toml). The essentials:
+
+- **Upstreams:** each chain lists its upstream nodes in order of preference. Backfill reads from the start block, so the first upstreams must keep full history; nodes that keep only recent blocks go last and serve to follow the head. `max_blocks` is the span a node answers in one call; the service halves it on refusal, so a rough value is fine.
+- **Secrets:** any string written `env:NAME` is read from that environment variable. Tokens, bucket keys, webhook URLs and upstream URLs with keys all go this way, with values in the environment file.
+- **Rule changes:** after editing the rules file, `systemctl reload galeed-logs`; new contracts and events are backfilled. Upstream and listener changes need a restart.
+
+## Backup and restore
+
+With `[backup]` set, the service takes a snapshot daily at the given UTC time:
+
+1. `VACUUM INTO` writes a consistent copy, compressed with zstd;
+2. `data_dir/backup/` keeps only the newest one;
+3. with `[backup.s3]` it is uploaded to S3-compatible storage (Cloudflare R2, Backblaze B2, MinIO, AWS S3), which keeps the newest 7 daily and 12 weekly (Sunday) snapshots and deletes the rest.
+
+The snapshot runs at low priority; at night it rarely meets a query. Take one now with `curl -X POST 127.0.0.1:8546/admin/backup`.
+
+**Restore:** stop the service, decompress the snapshot to `data_dir/galeed-logs.db`, start it. The follower catches up from the snapshot's head; less than a day of blocks, which public nodes still hold.
+
+```sh
+sudo systemctl stop galeed-logs
+zstd -d galeed-logs-2026-12-15-daily.db.zst -o /var/lib/galeed-logs/galeed-logs.db
+sudo chown galeed-logs: /var/lib/galeed-logs/galeed-logs.db
+sudo systemctl start galeed-logs
+```
+
+## Alarms
+
+With `[alarm]` set, these conditions send a JSON POST (`{"text": …, "content": …}`, accepted by Slack and Discord webhooks and Telegram `sendMessage?chat_id=` URLs), each at most once an hour:
+
+- a chain lags the upstream head by more than `lag_seconds`;
+- a chain's finalized block no longer matches the upstream and following has stopped;
+- a chain has a single upstream;
+- the data disk is fuller than `disk_percent`;
+- more than 100 wide queries outside the index were refused in an hour;
+- the daily backup failed.
+
+A dead service cannot report itself; point an external probe (UptimeRobot, say) at `/health` every minute. It answers 503 when a chain has stopped or lags.
+
+## Admin interface
+
+On `127.0.0.1:8546` only:
+
+| Request | Use |
+|---|---|
+| `GET /admin/watch?chain=<id>` | Contracts and event signatures collected on the chain, how far each is covered, and the log count |
+| `POST /admin/watch` `{"chain":1,"address":"0x…","from":123,"label":"…"}` | Add a contract, backfilled from block `from` |
+| `POST /admin/watch` `{"chain":1,"signature":"Event(address,uint256)"}` | Add an event signature, backfilled from the start block |
+| `POST /admin/backup` | Take a snapshot now |
+| `POST /admin/explain` `{"chain":1,"filter":{…}}` | Show the query plan for a filter, to check which index it uses |
+
+## Correctness and its limits
+
+- **Shape checks before storing:** every log has its 8 compared fields well formed, lies inside the asked range, matches the asked addresses or signatures, and has a unique index within its block. A failing segment is dropped and fetched again from the next upstream.
+- **Reorgs:** every round checks the new block's parent hash against the stored head. On a mismatch it rolls back to the last finalized block and fetches again. If the finalized block itself no longer matches, following stops and an alarm goes out.
+- **Fresh tail:** when a query's `toBlock` is above the indexed head, the service runs a round first and waits up to 5 seconds; if it still cannot reach the block it answers `header not found`, as geth does for blocks not yet produced.
+- **Single source:** each stretch of history comes from one upstream. If that upstream leaves out a log while answering in the right shape, the service cannot tell. In the apps, logs mostly serve as an index and contract contents are read from public nodes and compared; for contracts that only emit events and keep no state (the Galeed and Zikaron registries), a missing log has nothing to be checked against. Several services run by different people, all in the apps' endpoint lists, turn this layer into a comparison as well.
+
+## Resources
+
+Each log takes about 2.1 KB with its eight indexes. The five chains hold a little over ten thousand logs today. An Eravon order brings about 15 logs; a thousand orders a day add about 30 MB. A server with one core, 4 GB and 50 GB holds about 8 million logs.
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).
