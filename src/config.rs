@@ -432,6 +432,8 @@ mod tests {
         assert_eq!(r[&11155111].start_block, Some(11715660));
         assert_eq!(r[&8453].start_block, Some(52140621));
         assert_eq!(r[&8453].contracts.len(), 8);
+        assert_eq!(r[&84532].start_block, Some(74004532));
+        assert_eq!(r[&84532].contracts.len(), 8);
         let inst = r[&1].classes.iter().find(|c| c.name == "eravon-instance").unwrap();
         assert_eq!(
             hex::encode(&inst.code_hashes[0]),

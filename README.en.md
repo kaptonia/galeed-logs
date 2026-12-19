@@ -17,6 +17,7 @@ Anyone can run a copy on a server or on their own computer and add its address t
 | Base | `https://logs.galeed.xyz/base` |
 | Sepolia | `https://logs.galeed.xyz/sepolia` |
 | OP Sepolia | `https://logs.galeed.xyz/op-sepolia` |
+| Base Sepolia | `https://logs.galeed.xyz/base-sepolia` |
 
 In each app's network settings, add the matching address to every chain's endpoint list and keep the public nodes already there.
 
@@ -75,9 +76,9 @@ cp config.example.toml config.toml      # set data_dir to a local directory
 ./target/release/galeed-logs run
 ```
 
-On first start it follows each chain from the current head and backfills history in the background. With public nodes the five chains took about half an hour. Watch `http://127.0.0.1:8545/health`; `backfilling` at 0 on every chain means done.
+On first start it follows each chain from the current head and backfills history in the background. With public nodes the six chains took about half an hour. Watch `http://127.0.0.1:8545/health`; `backfilling` at 0 on every chain means done.
 
-Then in each app's network settings add `http://127.0.0.1:8545/<chain name>` to the chain's endpoint list, for example `http://127.0.0.1:8545/sepolia`. Names and ids are interchangeable: `mainnet` (1), `optimism` (10), `base` (8453), `sepolia` (11155111), `op-sepolia` (11155420).
+Then in each app's network settings add `http://127.0.0.1:8545/<chain name>` to the chain's endpoint list, for example `http://127.0.0.1:8545/sepolia`. Names and ids are interchangeable: `mainnet` (1), `optimism` (10), `base` (8453), `sepolia` (11155111), `op-sepolia` (11155420), `base-sepolia` (84532).
 
 ### On a server
 
@@ -202,7 +203,7 @@ python3 tools/compare.py --service http://127.0.0.1:8545/sepolia \
 
 ## Resources
 
-Each log takes about 2.1 KB with its eight indexes. The five chains hold about twenty thousand logs. An Eravon order brings about 15 logs; a thousand orders a day add about 30 MB. A server with one core, 4 GB and 50 GB holds about 8 million logs.
+Each log takes about 2.1 KB with its eight indexes. The six chains hold about twenty thousand logs. An Eravon order brings about 15 logs; a thousand orders a day add about 30 MB. A server with one core, 4 GB and 50 GB holds about 8 million logs.
 
 ## License
 

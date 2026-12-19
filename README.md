@@ -17,6 +17,7 @@ galeed-logs 是 Galeed、Zikaron、Eravon 三个应用共用的日志索引服�
 | Base | `https://logs.galeed.xyz/base` |
 | Sepolia | `https://logs.galeed.xyz/sepolia` |
 | OP Sepolia | `https://logs.galeed.xyz/op-sepolia` |
+| Base Sepolia | `https://logs.galeed.xyz/base-sepolia` |
 
 在应用的网络设置里，把对应的地址加进每条链的端点表，原有的公共节点照旧留着。
 
@@ -75,9 +76,9 @@ cp config.example.toml config.toml      # 把 data_dir 改成本机的目录
 ./target/release/galeed-logs run
 ```
 
-第一次启动从各链当前链头开始跟进，同时在后台回填历史。用公共节点回填五条链，实测约半小时。进度看 `http://127.0.0.1:8545/health`，各链的 `backfilling` 都为 0 就是回填完了。
+第一次启动从各链当前链头开始跟进，同时在后台回填历史。用公共节点回填六条链，实测约半小时。进度看 `http://127.0.0.1:8545/health`，各链的 `backfilling` 都为 0 就是回填完了。
 
-然后在应用的网络设置里，给每条链的端点表加一行 `http://127.0.0.1:8545/<链名>`，例如 Sepolia 是 `http://127.0.0.1:8545/sepolia`。链名与链号可以互换：`mainnet`（1）、`optimism`（10）、`base`（8453）、`sepolia`（11155111）、`op-sepolia`（11155420）。
+然后在应用的网络设置里，给每条链的端点表加一行 `http://127.0.0.1:8545/<链名>`，例如 Sepolia 是 `http://127.0.0.1:8545/sepolia`。链名与链号可以互换：`mainnet`（1）、`optimism`（10）、`base`（8453）、`sepolia`（11155111）、`op-sepolia`（11155420）、`base-sepolia`（84532）。
 
 ### 部署到云主机
 
@@ -202,7 +203,7 @@ python3 tools/compare.py --service http://127.0.0.1:8545/sepolia \
 
 ## 资源
 
-每条日志连同八条索引约占 2.1 KB。五条链合计约两万条。一笔 Eravon 订单连带约 15 条日志，每天一千笔订单约增 30 MB。1 核、4 GB、50 GB 的主机能放约 800 万条。
+每条日志连同八条索引约占 2.1 KB。六条链合计约两万条。一笔 Eravon 订单连带约 15 条日志，每天一千笔订单约增 30 MB。1 核、4 GB、50 GB 的主机能放约 800 万条。
 
 ## 许可
 

@@ -56,6 +56,14 @@ upstreams = [
 ]
 
 [[chain]]
+id = 84532
+upstreams = [
+  "https://base-sepolia.gateway.tenderly.co",
+  # The official node answers at most 200 blocks per call: enough to follow the head.
+  { url = "https://sepolia.base.org", max_blocks = 200 },
+]
+
+[[chain]]
 id = 11155111
 upstreams = [
   "https://rpc.sepolia.ethpandaops.io",
