@@ -102,6 +102,11 @@ signature = "Engaged(address,bytes32,uint256,address[],bytes32[],bytes32,uint64)
 [[event]]
 signature = "Founded(bytes32,uint256,uint256,uint256,address,address)"
 
+# Emitted by each lottery case when it opens, freezing its guild's panel. Guilds look for
+# their cases by signature and guild (topic1), without knowing the case addresses.
+[[event]]
+signature = "PanelFrozen(address,address,uint256,bytes32,address)"
+
 # ---------------------------------------------------------------- code classes
 
 # Eravon order instances: EIP-1167 proxies to a logic contract. Each instance emits

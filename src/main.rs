@@ -109,14 +109,10 @@ async fn check(cfg: &Config, rules: &BTreeMap<u64, config::ChainRules>) -> Resul
                 let up = upstream::Upstream::new(u.url()?, u.max_blocks());
                 let t = Instant::now();
                 match client.call(&up, "eth_chainId", serde_json::json!([])).await {
-                    Ok(v) if v.as_str().and_then(hex::parse_quantity) == Some(ch.id) => {
-                        let head = client
-                            .header(&up, "latest")
-                            .await
-                            .map(|h| h.number.to_string())
-                            .unwrap_or_else(|e| format!("head unreadable: {e}"));
-                        println!("  {role:8} {:40} ok, head {head}, {} ms", up.host, t.elapsed().as_millis());
-                    }
+                    Ok(v) if v.as_str().and_then(hex::parse_quantity) == Some(ch.id) => match client.header(&up, "latest").await {
+                        Ok(h) => println!("  {role:8} {:40} ok, head {}, {} ms", up.host, h.number, t.elapsed().as_millis()),
+                        Err(e) => println!("  {role:8} {:40} chain ok, head unreadable: {e}", up.host),
+                    },
                     Ok(v) => {
                         bad += 1;
                         println!("  {role:8} {:40} WRONG CHAIN {v}", up.host);
@@ -154,6 +150,7 @@ async fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     }
     for c in chains.values() {
         tokio::spawn(c.clone().follow());
+        tokio::spawn(c.clone().watch_heads());
         tokio::spawn(c.clone().backfill());
         tokio::spawn(c.clone().reconcile());
     }

@@ -12,7 +12,7 @@ use crate::config::{Birth, ChainConfig, ChainRules};
 use crate::db::{self, ChainRow, Store};
 use crate::hex;
 use crate::log::{Filter, Log};
-use crate::upstream::{fetch_range, first_ok, Client, Header, Keys, Upstream, UpstreamSet};
+use crate::upstream::{fetch_range, first_ok, Client, Header, Keys, Upstream, UpstreamSet, BULK, QUICK};
 
 /// Largest span the follower or the backfiller commits at once.
 const COMMIT_SPAN: u64 = 50_000;
@@ -61,6 +61,8 @@ pub struct Status {
     pub last_error: Option<String>,
     pub halted: Option<String>,
     pub lagging_entries: usize,
+    /// The newest block each following upstream reported at the last head check.
+    pub upstream_heads: Vec<Option<u64>>,
 }
 
 pub struct Chain {
@@ -85,13 +87,23 @@ pub struct Chain {
 fn set_of(list: &[crate::config::UpstreamConfig]) -> Result<UpstreamSet> {
     let mut v = Vec::new();
     for u in list {
-        v.push(Arc::new(Upstream::new(u.url()?, u.max_blocks())));
+        v.push(Arc::new(Upstream::new(u.url()?, u.max_blocks()).standby(u.standby())));
     }
     Ok(UpstreamSet::new(v))
 }
 
 fn fast_chain(id: u64) -> bool {
     matches!(id, 10 | 8453 | 11155420 | 84532 | 42161 | 421614)
+}
+
+/// Default head poll: half a second on Base (blocks every 0.2 s), a second on the other
+/// fast chains, four seconds elsewhere.
+fn default_poll_ms(id: u64) -> u64 {
+    match id {
+        8453 | 84532 => 500,
+        _ if fast_chain(id) => 1000,
+        _ => 4000,
+    }
 }
 
 impl Chain {
@@ -107,7 +119,7 @@ impl Chain {
         } else {
             set_of(&cfg.forward)?
         };
-        let poll = Duration::from_millis(cfg.poll_ms.unwrap_or(if fast_chain(cfg.id) { 1000 } else { 4000 }));
+        let poll = Duration::from_millis(cfg.poll_ms.unwrap_or(default_poll_ms(cfg.id)));
         let chain = Arc::new(Chain {
             id: cfg.id,
             rules: RwLock::new(rules),
@@ -262,6 +274,80 @@ impl Chain {
         }
     }
 
+    /// Follow the freshest upstream when the current one lags, without spending the other
+    /// upstreams' quota while all is well. The follower already learns the current upstream's
+    /// head every round, so the others are asked only when the index head stalls (no new block
+    /// for twice the poll interval, at least a second) and on a slow periodic check. A stall
+    /// moves following to another upstream that is ahead while the current one has nothing
+    /// newer; the periodic check moves it when the current one has not even reached the block
+    /// another upstream reported a check earlier.
+    pub async fn watch_heads(self: Arc<Self>) {
+        let n = self.main.list.len();
+        if self.main.list.iter().filter(|u| !u.standby).count() < 2 {
+            return;
+        }
+        let tick = self.poll.min(Duration::from_secs(1));
+        let stall = (self.poll * 2).max(Duration::from_secs(1));
+        let mut head = self.cov.read().unwrap().head;
+        let mut moved = Instant::now();
+        let mut checked = Instant::now();
+        let mut periodic = Instant::now();
+        let mut prev: Vec<Option<u64>> = vec![None; n];
+        while !self.stopped() {
+            tokio::time::sleep(tick).await;
+            let h = self.cov.read().unwrap().head;
+            if h != head {
+                head = h;
+                moved = Instant::now();
+            }
+            let stalled = moved.elapsed() >= stall && checked.elapsed() >= stall;
+            let due = periodic.elapsed() >= HEAD_CHECK;
+            if !stalled && !due {
+                continue;
+            }
+            checked = Instant::now();
+            let now = self.upstream_heads().await;
+            let cur = self.main.current_index();
+            // Past a double stall the current upstream's own number is not taken on trust: a
+            // node can report a new number while its header for "latest" stays old.
+            let trust = moved.elapsed() < stall * 2;
+            let to = if stalled { ahead_of_stalled(cur, head, &now, trust) } else { None };
+            let to = to.or_else(|| if due { lagging(cur, &prev, &now) } else { None });
+            if due {
+                periodic = Instant::now();
+                prev = now.clone();
+            }
+            if let Some((best, best_head)) = to {
+                tracing::info!(
+                    chain = self.id,
+                    from = %self.main.list[cur].host,
+                    to = %self.main.list[best].host,
+                    stale = ?now[cur],
+                    fresh = best_head,
+                    "following the freshest upstream"
+                );
+                self.main.settle_on(best);
+                self.wake_follow.notify_one();
+            }
+        }
+    }
+
+    /// Every following upstream's newest block, asked at once; None where it did not answer.
+    async fn upstream_heads(self: &Arc<Self>) -> Vec<Option<u64>> {
+        let mut asks = tokio::task::JoinSet::new();
+        for (i, u) in self.main.list.iter().enumerate().filter(|(_, u)| !u.standby) {
+            let u = u.clone();
+            let client = self.client.clone();
+            asks.spawn(async move { (i, client.block_number(&u).await.ok()) });
+        }
+        let mut now: Vec<Option<u64>> = vec![None; self.main.list.len()];
+        while let Some(Ok((i, h))) = asks.join_next().await {
+            now[i] = h;
+        }
+        self.status.lock().unwrap().upstream_heads = now.clone();
+        now
+    }
+
     /// One follower round. Returns true when more blocks are waiting.
     async fn round(self: &Arc<Self>) -> Result<bool, String> {
         let latest = self.header("latest".into()).await?;
@@ -295,10 +381,10 @@ impl Chain {
         let (addrs, topics) = self.cov.read().unwrap().caught_up();
         let mut logs = Vec::new();
         if !addrs.is_empty() {
-            logs.extend(fetch_range(&self.client, &self.main, &Keys::Addresses(addrs), h + 1, end).await?);
+            logs.extend(fetch_range(&self.client, &self.main, &Keys::Addresses(addrs), h + 1, end, QUICK).await?);
         }
         if !topics.is_empty() {
-            logs.extend(fetch_range(&self.client, &self.main, &Keys::Topics(topics), h + 1, end).await?);
+            logs.extend(fetch_range(&self.client, &self.main, &Keys::Topics(topics), h + 1, end, QUICK).await?);
         }
         if logs.iter().any(|l| l.block_num == end && l.block_hash != end_header.hash) {
             return Err(format!("chain {}: block {end} changed while reading, retrying", self.id));
@@ -448,13 +534,13 @@ impl Chain {
             let keys = job.keys.clone();
             let from = job.from;
             let logs = if from <= head {
-                fetch_range(&self.client, &self.main, &keys, from, head).await?
+                fetch_range(&self.client, &self.main, &keys, from, head, BULK).await?
             } else {
                 Vec::new()
             };
             self.commit_backfill(logs, keys, head).await?;
         } else {
-            let logs = fetch_range(&self.client, &self.main, &job.keys, job.from, job.to).await?;
+            let logs = fetch_range(&self.client, &self.main, &job.keys, job.from, job.to, BULK).await?;
             self.commit_backfill(logs, job.keys, job.to).await?;
         }
         Ok(true)
@@ -614,7 +700,7 @@ impl Chain {
             if self.stopped() {
                 return;
             }
-            if self.main.list.len() < 2 {
+            if self.main.list.iter().filter(|u| !u.standby).count() < 2 {
                 continue;
             }
             let fin = self.cov.read().unwrap().final_num;
@@ -636,8 +722,10 @@ impl Chain {
     }
 
     async fn reconcile_range(self: &Arc<Self>, from: u64, to: u64) -> Result<Option<String>, String> {
-        let cur = self.main.current_index();
-        let other = (cur + 1) % self.main.list.len();
+        // The next regular upstream after the current one; standby upstreams keep their quota.
+        let Some(&other) = self.main.order().iter().skip(1).find(|&&i| !self.main.list[i].standby) else {
+            return Ok(None);
+        };
         let single = UpstreamSet::new(vec![self.main.list[other].clone()]);
         let (addrs, topics): (Vec<[u8; 20]>, Vec<[u8; 32]>) = {
             let c = self.cov.read().unwrap();
@@ -670,7 +758,7 @@ impl Chain {
             ));
         }
         for (keys, f) in checks {
-            let theirs = fetch_range(&self.client, &single, &keys, from, to).await?;
+            let theirs = fetch_range(&self.client, &single, &keys, from, to, BULK).await?;
             let id = self.id;
             let mine = match self.store.read(move |c| db::query(c, id, &f)).await.map_err(|e| e.to_string())? {
                 db::QueryOut::Rows(r) => r,
@@ -731,6 +819,45 @@ struct Job {
 /// Most addresses sent in one eth_getLogs.
 const MAX_KEYS: usize = 200;
 
+/// How often the other upstreams are asked while the index head keeps moving.
+const HEAD_CHECK: Duration = Duration::from_secs(10);
+
+/// While the index head is stalled at `head`: the upstream to switch to when another upstream
+/// is ahead and the current one, `cur`, has nothing newer (or does not answer). With `trust`
+/// false the current upstream's own number is ignored. Returns the upstream with the highest head.
+fn ahead_of_stalled(cur: usize, head: u64, now: &[Option<u64>], trust: bool) -> Option<(usize, u64)> {
+    if trust && now[cur].is_some_and(|h| h > head) {
+        return None;
+    }
+    let (best, top) = now
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != cur)
+        .filter_map(|(i, h)| h.map(|h| (i, h)))
+        .max_by_key(|(i, h)| (*h, std::cmp::Reverse(*i)))?;
+    (top > head).then_some((best, top))
+}
+
+/// The upstream to switch to when the current one, `cur`, is a check behind: its head now is
+/// below the best head another upstream reported at the previous check. Returns that other
+/// upstream with the highest head now.
+fn lagging(cur: usize, prev: &[Option<u64>], now: &[Option<u64>]) -> Option<(usize, u64)> {
+    let prev_best = prev.iter().enumerate().filter(|(i, _)| *i != cur).filter_map(|(_, h)| *h).max()?;
+    if now[cur].is_some_and(|h| h >= prev_best) {
+        return None;
+    }
+    let (best, head) = now
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != cur)
+        .filter_map(|(i, h)| h.map(|h| (i, h)))
+        .max_by_key(|(i, h)| (*h, std::cmp::Reverse(*i)))?;
+    if now[cur].is_some_and(|h| h >= head) {
+        return None;
+    }
+    Some((best, head))
+}
+
 /// Choose the next backfill segment: start at the lowest coverage `c`, run to `c + COMMIT_SPAN`
 /// or the head, and take every lagging entry whose coverage lies below the segment's end.
 /// Entries already covered past `c` read a stretch twice; the duplicates are dropped on insert,
@@ -770,6 +897,34 @@ fn plan(lag_a: &[([u8; 20], u64)], lag_t: &[([u8; 32], u64)], head: u64) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_the_freshest_upstream_only_when_a_check_behind() {
+        // Current (0) is one block behind a peer that just got the block: wait a check.
+        assert_eq!(lagging(0, &[Some(99), Some(99)], &[Some(99), Some(100)]), None);
+        // A check later it has the block: stay.
+        assert_eq!(lagging(0, &[Some(99), Some(100)], &[Some(100), Some(101)]), None);
+        // A check later it still has not reached what the peer had then: switch to the freshest.
+        assert_eq!(lagging(0, &[Some(99), Some(100), Some(100)], &[Some(99), Some(101), Some(102)]), Some((2, 102)));
+        // Silent or slow current upstream counts as behind.
+        assert_eq!(lagging(1, &[Some(100), Some(100)], &[Some(101), None]), Some((0, 101)));
+        // Nobody else answered before: nothing to compare.
+        assert_eq!(lagging(0, &[Some(100), None], &[Some(100), Some(105)]), None);
+    }
+
+    #[test]
+    fn a_stalled_head_moves_to_an_upstream_that_is_ahead() {
+        // The current upstream has a newer block: the follower will take it, stay.
+        assert_eq!(ahead_of_stalled(0, 100, &[Some(101), Some(102)], true), None);
+        // ... unless the stall has lasted so long that its number is not taken on trust.
+        assert_eq!(ahead_of_stalled(0, 100, &[Some(101), Some(102)], false), Some((1, 102)));
+        // The current upstream is stuck at the index head while others are ahead: freshest wins.
+        assert_eq!(ahead_of_stalled(0, 100, &[Some(100), Some(101), Some(103)], true), Some((2, 103)));
+        // The current upstream does not answer: same.
+        assert_eq!(ahead_of_stalled(1, 100, &[Some(102), None], true), Some((0, 102)));
+        // Nobody is ahead: the chain itself is quiet, stay.
+        assert_eq!(ahead_of_stalled(0, 100, &[Some(100), Some(100), None], false), None);
+    }
 
     #[test]
     fn plan_merges_groups_and_stops_at_head() {

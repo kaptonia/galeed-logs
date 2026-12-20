@@ -88,6 +88,10 @@ pub enum UpstreamConfig {
         /// Largest block span this upstream answers in one eth_getLogs. Default 10000.
         #[serde(default)]
         max_blocks: Option<u64>,
+        /// Asked only in a round where every other upstream failed; never checked for its
+        /// head and never kept as the current upstream. For keyed upstreams with a small quota.
+        #[serde(default)]
+        standby: bool,
     },
 }
 
@@ -103,6 +107,9 @@ impl UpstreamConfig {
             UpstreamConfig::Url(_) => 10_000,
             UpstreamConfig::Full { max_blocks, .. } => max_blocks.unwrap_or(10_000).max(1),
         }
+    }
+    pub fn standby(&self) -> bool {
+        matches!(self, UpstreamConfig::Full { standby: true, .. })
     }
 }
 

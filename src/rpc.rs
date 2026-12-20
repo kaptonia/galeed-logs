@@ -17,7 +17,7 @@ use crate::chain::Chain;
 use crate::db::{self, QueryOut, Store};
 use crate::hex;
 use crate::log::{BlockRef, Filter, Request};
-use crate::upstream::{Client, UpErr};
+use crate::upstream::{after_error, Client, Next};
 
 /// Widest span forwarded for logs outside the index.
 pub const FORWARD_SPAN: u64 = 200_000;
@@ -245,7 +245,6 @@ async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from:
         let mut errors = Vec::new();
         'ups: for i in chain.forward.order() {
             let u = chain.forward.list[i].clone();
-            let mut waits = [300u64, 900].into_iter();
             loop {
                 calls += 1;
                 if calls > 80 {
@@ -268,23 +267,11 @@ async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from:
                         done = true;
                         break 'ups;
                     }
-                    Err(UpErr::TooWide(m)) => {
-                        if u.width() == 1 {
-                            errors.push(m);
+                    Err(e) => {
+                        if let Next::Skip = after_error(&u, &e, end - at + 1) {
+                            errors.push(e.to_string());
                             continue 'ups;
                         }
-                        u.narrow();
-                    }
-                    Err(UpErr::RateLimited(m)) => match waits.next() {
-                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                        None => {
-                            errors.push(m);
-                            continue 'ups;
-                        }
-                    },
-                    Err(UpErr::Failed(m)) => {
-                        errors.push(m);
-                        continue 'ups;
                     }
                 }
             }
@@ -318,6 +305,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
             "behind_seconds": behind,
             "finalized": fin,
             "upstream": c.main.current().host,
+            "upstreams": c.main.list.iter().enumerate().map(|(i, u)| json!({"host": u.host, "head": st.upstream_heads.get(i).copied().flatten(), "standby": u.standby})).collect::<Vec<_>>(),
             "contracts": nwatch,
             "signatures": nsig,
             "backfilling": st.lagging_entries,

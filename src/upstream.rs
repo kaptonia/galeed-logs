@@ -15,6 +15,8 @@ pub enum UpErr {
     RateLimited(String),
     /// The upstream refuses the block span or result size: narrow.
     TooWide(String),
+    /// No answer within the deadline: narrow a wide span, otherwise try the next upstream.
+    TimedOut(String),
     /// Anything else: try the next upstream.
     Failed(String),
 }
@@ -24,6 +26,7 @@ impl std::fmt::Display for UpErr {
         match self {
             UpErr::RateLimited(m) => write!(f, "rate limited: {m}"),
             UpErr::TooWide(m) => write!(f, "range refused: {m}"),
+            UpErr::TimedOut(m) => write!(f, "{m}"),
             UpErr::Failed(m) => write!(f, "{m}"),
         }
     }
@@ -36,6 +39,8 @@ pub struct Upstream {
     max: u64,
     width: AtomicU64,
     streak: AtomicU32,
+    /// Asked only after every other upstream failed; see `UpstreamSet::order`.
+    pub standby: bool,
 }
 
 impl Upstream {
@@ -50,13 +55,19 @@ impl Upstream {
             max,
             width: AtomicU64::new(max),
             streak: AtomicU32::new(0),
+            standby: false,
         }
+    }
+    pub fn standby(mut self, standby: bool) -> Upstream {
+        self.standby = standby;
+        self
     }
     pub fn width(&self) -> u64 {
         self.width.load(Ordering::Relaxed).max(1)
     }
-    pub fn narrow(&self) {
-        let w = self.width();
+    /// Halve the width below a span the upstream refused or could not answer in time.
+    pub fn narrow_below(&self, span: u64) {
+        let w = self.width().min(span);
         self.width.store((w / 2).max(1), Ordering::Relaxed);
         self.streak.store(0, Ordering::Relaxed);
     }
@@ -103,10 +114,11 @@ pub fn classify(status: u16, body_msg: &str) -> UpErr {
         || m.contains("limit exceeded")
         || m.contains("exceed")
         || m.contains("too large")
-        || m.contains("timeout")
-        || m.contains("timed out")
     {
         return UpErr::TooWide(trim(body_msg));
+    }
+    if m.contains("timeout") || m.contains("timed out") {
+        return UpErr::TimedOut(trim(body_msg));
     }
     UpErr::Failed(trim(body_msg))
 }
@@ -124,6 +136,14 @@ fn trim(s: &str) -> String {
     }
 }
 
+/// Deadline for calls at the head: block numbers, headers, and logs over the few newest
+/// blocks. A healthy node answers these in well under a second; a slower one is skipped.
+pub const QUICK: Duration = Duration::from_secs(1);
+/// Deadline for wide log reads. A span that cannot be answered in time is halved.
+pub const BULK: Duration = Duration::from_secs(3);
+/// Spans up to this many blocks are never narrowed on a timeout: the node is slow, not the span wide.
+const SLOW_SPAN: u64 = 100;
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -132,8 +152,8 @@ pub struct Client {
 impl Client {
     pub fn new() -> Client {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
+            .timeout(BULK)
+            .connect_timeout(BULK)
             .user_agent(concat!("galeed-logs/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("http client");
@@ -141,16 +161,21 @@ impl Client {
     }
 
     pub async fn call(&self, u: &Upstream, method: &str, params: Value) -> Result<Value, UpErr> {
+        self.call_within(u, method, params, BULK).await
+    }
+
+    pub async fn call_within(&self, u: &Upstream, method: &str, params: Value, deadline: Duration) -> Result<Value, UpErr> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let resp = self.http.post(&u.url).json(&body).send().await.map_err(|e| {
+        let fail = |e: reqwest::Error| {
             if e.is_timeout() {
-                UpErr::TooWide("upstream timed out".into())
+                UpErr::TimedOut(format!("{} did not answer within {} ms", u.host, deadline.as_millis()))
             } else {
                 UpErr::Failed(format!("{}: {}", u.host, without_url(&e)))
             }
-        })?;
+        };
+        let resp = self.http.post(&u.url).timeout(deadline).json(&body).send().await.map_err(fail)?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.map_err(|e| UpErr::Failed(format!("{}: {}", u.host, without_url(&e))))?;
+        let text = resp.text().await.map_err(fail)?;
         let v: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(_) => return Err(classify(status, &format!("{} answered HTTP {status} without JSON: {}", u.host, trim(&text)))),
@@ -173,7 +198,7 @@ impl Client {
     }
 
     pub async fn header(&self, u: &Upstream, block: &str) -> Result<Header, UpErr> {
-        let v = self.call(u, "eth_getBlockByNumber", json!([block, false])).await?;
+        let v = self.call_within(u, "eth_getBlockByNumber", json!([block, false]), QUICK).await?;
         parse_header(&v).ok_or_else(|| UpErr::Failed(format!("{} has no block {block}", u.host)))
     }
 
@@ -184,8 +209,15 @@ impl Client {
             .ok_or_else(|| UpErr::Failed(format!("{} answered eth_getCode malformed", u.host)))
     }
 
+    pub async fn block_number(&self, u: &Upstream) -> Result<u64, UpErr> {
+        let v = self.call_within(u, "eth_blockNumber", json!([]), QUICK).await?;
+        v.as_str()
+            .and_then(hex::parse_quantity)
+            .ok_or_else(|| UpErr::Failed(format!("{} answered eth_blockNumber malformed", u.host)))
+    }
+
     /// One eth_getLogs call for our own keys, with shape checks.
-    pub async fn logs(&self, u: &Upstream, keys: &Keys, from: u64, to: u64) -> Result<Vec<Log>, UpErr> {
+    pub async fn logs(&self, u: &Upstream, keys: &Keys, from: u64, to: u64, deadline: Duration) -> Result<Vec<Log>, UpErr> {
         let filter = match keys {
             Keys::Addresses(a) => {
                 json!({"address": a.iter().map(|x| hex::encode(x)).collect::<Vec<_>>(), "fromBlock": hex::quantity(from), "toBlock": hex::quantity(to)})
@@ -194,7 +226,7 @@ impl Client {
                 json!({"topics": [t.iter().map(|x| hex::encode(x)).collect::<Vec<_>>()], "fromBlock": hex::quantity(from), "toBlock": hex::quantity(to)})
             }
         };
-        let v = self.call(u, "eth_getLogs", json!([filter])).await?;
+        let v = self.call_within(u, "eth_getLogs", json!([filter]), deadline).await?;
         let arr = v
             .as_array()
             .ok_or_else(|| UpErr::Failed(format!("{} answered eth_getLogs without an array", u.host)))?;
@@ -292,14 +324,21 @@ impl UpstreamSet {
         self.list[self.current_index()].clone()
     }
 
-    /// Indexes to try, current first.
+    /// Indexes to try: the regular upstreams from the current one on, then the standby ones.
     pub fn order(&self) -> Vec<usize> {
         let n = self.list.len();
         let c = self.current_index();
-        (0..n).map(|k| (c + k) % n).collect()
+        let ring = (0..n).map(|k| (c + k) % n);
+        let (mut regular, standby): (Vec<usize>, Vec<usize>) = ring.partition(|&i| !self.list[i].standby);
+        regular.extend(standby);
+        regular
     }
 
+    /// Keep asking upstream `i` first from now on. A standby upstream is never kept.
     pub fn settle_on(&self, i: usize) {
+        if self.list[i].standby {
+            return;
+        }
         if self.current.swap(i, Ordering::Relaxed) != i {
             *self.switched_at.lock().unwrap() = if i == 0 { None } else { Some(Instant::now()) };
         }
@@ -310,9 +349,33 @@ impl UpstreamSet {
     }
 }
 
+/// What to do after one failed log call over `span` blocks.
+pub enum Next {
+    /// Ask the same upstream again: its width was cut below the span.
+    Retry,
+    /// Move on to the next upstream.
+    Skip,
+}
+
+/// Narrow on a refused or slow wide span; move on for anything else. Rate limits move on at once:
+/// another upstream answers sooner than a wait would.
+pub fn after_error(u: &Upstream, e: &UpErr, span: u64) -> Next {
+    match e {
+        UpErr::TooWide(_) if span > 1 => {
+            u.narrow_below(span);
+            Next::Retry
+        }
+        UpErr::TimedOut(_) if span > SLOW_SPAN => {
+            u.narrow_below(span);
+            Next::Retry
+        }
+        _ => Next::Skip,
+    }
+}
+
 /// Fetch our logs over `[from, to]`, cutting the span to each upstream's width and failing
-/// over between upstreams. Returns the logs and the host that served the last segment.
-pub async fn fetch_range(client: &Client, set: &UpstreamSet, keys: &Keys, from: u64, to: u64) -> Result<Vec<Log>, String> {
+/// over between upstreams.
+pub async fn fetch_range(client: &Client, set: &UpstreamSet, keys: &Keys, from: u64, to: u64, deadline: Duration) -> Result<Vec<Log>, String> {
     let mut out = Vec::new();
     let mut at = from;
     while at <= to {
@@ -320,10 +383,9 @@ pub async fn fetch_range(client: &Client, set: &UpstreamSet, keys: &Keys, from: 
         let mut errors = Vec::new();
         'upstreams: for i in set.order() {
             let u = set.list[i].clone();
-            let mut waits = [300u64, 900, 2700].into_iter();
             loop {
                 let end = to.min(at.saturating_add(u.width() - 1));
-                match client.logs(&u, keys, at, end).await {
+                match client.logs(&u, keys, at, end, deadline).await {
                     Ok(mut logs) => {
                         u.widen();
                         out.append(&mut logs);
@@ -332,23 +394,11 @@ pub async fn fetch_range(client: &Client, set: &UpstreamSet, keys: &Keys, from: 
                         done = true;
                         break 'upstreams;
                     }
-                    Err(UpErr::TooWide(m)) => {
-                        if u.width() == 1 {
-                            errors.push(m);
+                    Err(e) => {
+                        if let Next::Skip = after_error(&u, &e, end - at + 1) {
+                            errors.push(e.to_string());
                             continue 'upstreams;
                         }
-                        u.narrow();
-                    }
-                    Err(UpErr::RateLimited(m)) => match waits.next() {
-                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                        None => {
-                            errors.push(m);
-                            continue 'upstreams;
-                        }
-                    },
-                    Err(UpErr::Failed(m)) => {
-                        errors.push(m);
-                        continue 'upstreams;
                     }
                 }
             }
@@ -365,7 +415,7 @@ pub async fn fetch_range(client: &Client, set: &UpstreamSet, keys: &Keys, from: 
     Ok(out)
 }
 
-/// Ask the upstreams in order for one call; failover on any error.
+/// Ask the upstreams in order for one call; fail over on any error.
 pub async fn first_ok<T, F, Fut>(set: &UpstreamSet, mut f: F) -> Result<T, String>
 where
     F: FnMut(Arc<Upstream>) -> Fut,
@@ -374,25 +424,12 @@ where
     let mut errors = Vec::new();
     for i in set.order() {
         let u = set.list[i].clone();
-        let mut waits = [300u64, 900].into_iter();
-        loop {
-            match f(u.clone()).await {
-                Ok(v) => {
-                    set.settle_on(i);
-                    return Ok(v);
-                }
-                Err(UpErr::RateLimited(m)) => match waits.next() {
-                    Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                    None => {
-                        errors.push(m);
-                        break;
-                    }
-                },
-                Err(e) => {
-                    errors.push(e.to_string());
-                    break;
-                }
+        match f(u.clone()).await {
+            Ok(v) => {
+                set.settle_on(i);
+                return Ok(v);
             }
+            Err(e) => errors.push(e.to_string()),
         }
     }
     let e = errors.join("; ");
@@ -412,5 +449,39 @@ mod tests {
         assert!(matches!(classify(200, "error code: 1015"), UpErr::RateLimited(_)));
         assert!(matches!(classify(200, "4444 pruned history unavailable"), UpErr::Failed(_)));
         assert!(matches!(classify(200, "execution reverted"), UpErr::Failed(_)));
+        assert!(matches!(classify(408, "Request timeout on the free plan"), UpErr::TimedOut(_)));
+        assert!(matches!(
+            classify(400, "ranges over 100 blocks are not supported on free plan"),
+            UpErr::TooWide(_)
+        ));
+    }
+
+    #[test]
+    fn narrows_below_the_span_or_moves_on() {
+        let u = Upstream::new("https://node.example".into(), 10_000);
+        // A refused span of three blocks narrows below three, whatever the width was.
+        assert!(matches!(after_error(&u, &UpErr::TooWide("x".into()), 3), Next::Retry));
+        assert_eq!(u.width(), 1);
+        assert!(matches!(after_error(&u, &UpErr::TooWide("x".into()), 1), Next::Skip));
+        // A timeout on a few blocks is a slow node: move on and keep the width.
+        let u = Upstream::new("https://node.example".into(), 10_000);
+        assert!(matches!(after_error(&u, &UpErr::TimedOut("x".into()), 5), Next::Skip));
+        assert_eq!(u.width(), 10_000);
+        // A timeout on a wide span narrows.
+        assert!(matches!(after_error(&u, &UpErr::TimedOut("x".into()), 8_000), Next::Retry));
+        assert_eq!(u.width(), 4_000);
+        // Rate limits move on at once.
+        assert!(matches!(after_error(&u, &UpErr::RateLimited("x".into()), 8_000), Next::Skip));
+    }
+
+    #[test]
+    fn standby_upstreams_come_last_and_are_never_kept() {
+        let up = |s: bool| Arc::new(Upstream::new("https://node.example".into(), 100).standby(s));
+        let set = UpstreamSet::new(vec![up(false), up(true), up(false), up(true)]);
+        assert_eq!(set.order(), vec![0, 2, 1, 3]);
+        set.settle_on(2);
+        assert_eq!(set.order(), vec![2, 0, 3, 1]);
+        set.settle_on(3);
+        assert_eq!(set.current_index(), 2);
     }
 }

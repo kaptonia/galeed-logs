@@ -23,9 +23,15 @@ tokens = []
 # (rules/galeed.toml in the source). Point it at your own file to change them.
 rules = "builtin"
 
-# Each chain lists its upstream JSON-RPC nodes in order of preference. max_blocks is the
-# widest block span the node answers in one eth_getLogs (default 10000); the service
-# narrows on its own when a node refuses, so a rough value is fine.
+# Each chain lists its upstream JSON-RPC nodes in order of preference. Three or more are
+# advised: when the head stalls, and every 10 seconds, the service asks every upstream for its
+# newest block and follows the freshest. max_blocks is the widest block span the node answers in one eth_getLogs
+# (default 10000); the service narrows on its own when a node refuses, so a rough value is fine.
+# The public nodes below answer without a key and were checked to accept both address and
+# signature-only log queries. An upstream marked standby = true (a keyed node with a small free
+# quota, say) is asked only in a round where all the others failed, and is never checked for its
+# head or kept as the current upstream:
+#   { url = "env:BASE_KEYED_URL", max_blocks = 10, standby = true },
 #
 # Backfill reads each chain from its start block, so the first upstreams must keep full
 # history (an archive or a node with full logs). Nodes that keep only recent blocks are
@@ -36,7 +42,7 @@ id = 1
 upstreams = [
   "https://rpc.mevblocker.io",
   { url = "https://mainnet.gateway.tenderly.co", max_blocks = 1500 },
-  "https://ethereum-rpc.publicnode.com",
+  { url = "https://eth.drpc.org", max_blocks = 100 },
 ]
 
 [[chain]]
@@ -44,23 +50,23 @@ id = 10
 upstreams = [
   "https://mainnet.optimism.io",
   { url = "https://optimism.gateway.tenderly.co", max_blocks = 9000 },
-  "https://optimism-rpc.publicnode.com",
+  { url = "https://optimism.drpc.org", max_blocks = 100 },
 ]
 
 [[chain]]
 id = 8453
 upstreams = [
   "https://base.gateway.tenderly.co",
-  # A second Base upstream with full logs is strongly advised, for example a paid node:
-  # "env:BASE_RPC_URL",
+  { url = "https://base.drpc.org", max_blocks = 100 },
+  { url = "https://8453.rpc.thirdweb.com", max_blocks = 1000 },
 ]
 
 [[chain]]
 id = 84532
 upstreams = [
   "https://base-sepolia.gateway.tenderly.co",
-  # The official node answers at most 200 blocks per call: enough to follow the head.
   { url = "https://sepolia.base.org", max_blocks = 200 },
+  { url = "https://84532.rpc.thirdweb.com", max_blocks = 1000 },
 ]
 
 [[chain]]
@@ -68,7 +74,7 @@ id = 11155111
 upstreams = [
   "https://rpc.sepolia.ethpandaops.io",
   { url = "https://sepolia.gateway.tenderly.co", max_blocks = 1400 },
-  "https://ethereum-sepolia-rpc.publicnode.com",
+  { url = "https://sepolia.drpc.org", max_blocks = 100 },
 ]
 
 [[chain]]
@@ -76,13 +82,13 @@ id = 11155420
 upstreams = [
   "https://sepolia.optimism.io",
   { url = "https://optimism-sepolia.gateway.tenderly.co", max_blocks = 9000 },
-  "https://optimism-sepolia-rpc.publicnode.com",
+  { url = "https://optimism-sepolia.drpc.org", max_blocks = 100 },
 ]
 
 # Optional per chain:
 #   archive  = [...]   upstreams for bisecting a contract's birth block (need archive state)
 #   forward  = [...]   upstreams for log queries outside the index
-#   poll_ms  = 1000    head poll interval
+#   poll_ms  = 1000    head poll interval (default 500 on Base, 1000 on other L2s, 4000 elsewhere)
 #   start_block = N    start of event-signature collection (needed for chains without
 #                      fixed contracts in the rules)
 #   names = ["..."]   extra path names; mainnet, optimism, base, arbitrum, sepolia,
