@@ -6,7 +6,22 @@
 #   [[event]]     an event signature: every log with this topic0 is kept, whoever emits it,
 #                 from the chain's start block (the earliest deploy block of that chain).
 #   [[class]]     a code class: an emitter of a listed event whose runtime code hash is in
-#                 the class is promoted to a watched contract, and all its logs are kept.
+#                 the class is promoted, and all its logs are kept. With `events` (every
+#                 event the class's code can emit) those are collected by signature and a
+#                 member's logs are answered from them; the follower then carries no member
+#                 addresses, so its cost does not grow with the number of members. Without
+#                 `events`, members are followed by address from their birth block.
+#   [[mention]]   logs of an event whose topic at a given position names a contract of a
+#                 code class, whoever emits them (a token's Transfer to an order instance).
+#                 Each contract's are kept from `lookback` blocks before its birth (never
+#                 before `since`, default the chain's start block). With prove =
+#                 "erc20-balance", a query reaching further back that names its token is
+#                 answered once the contract is shown to have had no code and a zero
+#                 balance of that token at the block before: nothing reached it earlier.
+#                 Mentions are brought to the head every 30 seconds, and at once when a
+#                 query needs them. With `until`, an event the contract itself emits, its
+#                 mentions are kept up to and including the block of that event and followed
+#                 no further; a query reaching past it is forwarded.
 #
 # Deploy blocks are the blocks where the contract's code first appears
 # (eth_getCode is empty at block N-1 and present at block N).
@@ -107,15 +122,59 @@ signature = "Founded(bytes32,uint256,uint256,uint256,address,address)"
 [[event]]
 signature = "PanelFrozen(address,address,uint256,bytes32,address)"
 
+# Bridge moves the wallets follow: deposits on L1 (ETH and tokens, on every OP-stack
+# chain's L1 bridge), CCTP burns on every chain, withdrawals on L2.
+[[event]]
+signature = "ETHDepositInitiated(address,address,uint256,bytes)"
+
+[[event]]
+signature = "ERC20DepositInitiated(address,address,address,address,uint256,bytes)"
+
+[[event]]
+signature = "DepositForBurn(address,uint256,address,bytes32,uint32,bytes32,bytes32,uint256,uint32,bytes)"
+
+[[event]]
+signature = "MessagePassed(uint256,address,address,uint256,uint256,bytes,bytes32)"
+
+[[event]]
+signature = "WithdrawalInitiated(address,address,address,address,uint256,bytes)"
+
 # ---------------------------------------------------------------- code classes
 
 # Eravon order instances: EIP-1167 proxies to a logic contract. Each instance emits
 # Opened in the transaction that deploys it, so its first log marks its birth block.
+# `events` is every event either logic contract emits (the current one and the Sepolia
+# trial), with the venue interface's Seated, Committed and Anchored.
 [[class]]
 name = "eravon-instance"
 via = ["Opened(bytes32,address,address,address,uint256,bytes32)"]
 eip1167 = ["0x63c2C2a4b21Ad15d68F2A42e746feDB1D8470875", "0x092d6f5B8078441958cD165919041e3AeEA01Bca"]
 birth = "first-log"
+events = [
+  "Opened(bytes32,address,address,address,uint256,bytes32)",
+  "Priced(address,uint256,uint256,uint256,uint256,uint64)",
+  "PanelFrozen(address,address,uint256,bytes32,address)",
+  "PanelFrozen(address,uint256,bytes32)",
+  "DrawArmed(uint64,uint64)",
+  "DeliveryClaimed(bytes32)",
+  "Confirmed()",
+  "Disputed()",
+  "Settled(uint16)",
+  "Ruled(uint64,bytes32)",
+  "Resigned(bytes32,uint8)",
+  "Lapsed(uint16)",
+  "Lapsed(uint64)",
+  "Refunded(uint8)",
+  "Closed(uint8,uint256,uint256,uint256,uint256)",
+  "Swept(address,address,uint256)",
+  "Consented(address,bytes32)",
+  "Pulled(address,address,address,address,uint256)",
+  "FundBound(address,address)",
+  "Revoked(address,bytes32)",
+  "Seated(address,bytes32,uint64)",
+  "Committed(bytes32,address,bytes32)",
+  "Anchored(address,bytes32,bytes)",
+]
 
 # Companies: proxies whose runtime code hash is fixed. The birth block is found by
 # bisecting eth_getCode on an archive upstream.
@@ -124,3 +183,22 @@ name = "company"
 via = ["Founded(bytes32,uint256,uint256,uint256,address,address)"]
 code_hashes = ["0xd835290ef8e1e5d59fb0272ad79e6bc1ee710c1dcc1050874678e75a666bde6e"]
 birth = "bisect"
+
+# ---------------------------------------------------------------- mentions
+
+# Token transfers into Eravon order instances, in any token. An instance's address is fixed
+# by its order before it is deployed, and payment arrives first, a few blocks ahead. Each
+# instance's transfers are kept from a day before its birth; the products read from the
+# listing's post block or from Eravon's first block on the chain (`since`, the succession
+# book's deploy block), and the stretch before that day is shown empty by the token balance.
+# Once an order is closed only what leaves it counts (Swept, collected with the instance's
+# events), so an instance's inflows are kept up to its Closed block.
+[[mention]]
+name = "eravon-instance-inflow"
+signature = "Transfer(address,address,uint256)"
+topic = 2
+class = "eravon-instance"
+since = { 11155111 = 11998635, 11155420 = 52436766, 1 = 26387027, 10 = 159372716, 8453 = 70877371, 84532 = 74004544 }
+lookback = { 11155111 = 7200, 11155420 = 43200, 1 = 7200, 10 = 43200, 8453 = 432000, 84532 = 432000 }
+prove = "erc20-balance"
+until = "Closed(uint8,uint256,uint256,uint256,uint256)"

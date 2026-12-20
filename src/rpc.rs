@@ -23,6 +23,8 @@ use crate::upstream::{after_error, Client, Next};
 pub const FORWARD_SPAN: u64 = 200_000;
 /// How long a query waits for the head to reach its toBlock.
 const TAIL_WAIT: Duration = Duration::from_secs(5);
+/// How long a query waits for the mention lane, and again for proofs.
+const MENTION_WAIT: Duration = Duration::from_secs(10);
 
 pub struct App {
     pub chains: BTreeMap<u64, Arc<Chain>>,
@@ -170,7 +172,7 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
             from: f.from.min(c.head),
             ..f.clone()
         };
-        c.answers(&probe)
+        c.answers(&probe) || c.mention_entries(&probe).is_some()
     };
     if to > head && indexed_at_head {
         let deadline = Instant::now() + TAIL_WAIT;
@@ -185,7 +187,25 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
             }
         }
     }
-    let answers = chain.cov.read().unwrap().answers(&f);
+    let mut answers = chain.cov.read().unwrap().answers(&f);
+    if !answers {
+        // Mentions follow every half minute: bring them to the head now, and show any part
+        // before an entry's start empty for the tokens asked.
+        let entries = chain.cov.read().unwrap().mention_entries(&f);
+        if let Some(entries) = entries {
+            let behind = {
+                let c = chain.cov.read().unwrap();
+                entries.iter().any(|(k, _)| c.mentions.get(k).is_some_and(|(_, cov)| *cov < f.to))
+            };
+            if behind {
+                let _ = tokio::time::timeout(MENTION_WAIT, chain.mention_lane()).await;
+            }
+            if !chain.cov.read().unwrap().answers(&f) {
+                let _ = tokio::time::timeout(MENTION_WAIT, chain.prove_empty(&f, &entries)).await;
+            }
+            answers = chain.cov.read().unwrap().answers(&f);
+        }
+    }
     if answers {
         let id = chain.id;
         let q = f.clone();
@@ -289,9 +309,9 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     let mut chains = Vec::new();
     let mut ok = true;
     for (id, c) in &app.chains {
-        let (head, fin, nwatch, nsig) = {
+        let (head, fin, nwatch, nmember, nsig, nmention) = {
             let cov = c.cov.read().unwrap();
-            (cov.head, cov.final_num, cov.watch.len(), cov.sigs.len())
+            (cov.head, cov.final_num, cov.watch.len(), cov.members.len(), cov.sigs.len(), cov.mentions.len())
         };
         let st = c.status.lock().unwrap().clone();
         let behind = st.behind_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
@@ -307,7 +327,9 @@ async fn health(State(app): State<Arc<App>>) -> Response {
             "upstream": c.main.current().host,
             "upstreams": c.main.list.iter().enumerate().map(|(i, u)| json!({"host": u.host, "head": st.upstream_heads.get(i).copied().flatten(), "standby": u.standby})).collect::<Vec<_>>(),
             "contracts": nwatch,
+            "members": nmember,
             "signatures": nsig,
+            "mentions": nmention,
             "backfilling": st.lagging_entries,
             "last_error": st.last_error,
             "halted": st.halted,
@@ -336,10 +358,10 @@ async fn admin_list(State(app): State<Arc<App>>, Query(q): Query<ChainQ>) -> Res
     let id = q.chain;
     let rows = app
         .store
-        .read(move |c| Ok((db::load_watch(c, id)?, db::load_sigs(c, id)?, db::count_logs(c, id)?)))
+        .read(move |c| Ok((db::load_watch(c, id)?, db::load_sigs(c, id)?, db::load_mentions(c, id)?, db::count_logs(c, id)?)))
         .await;
     match rows {
-        Ok((watch, sigs, n)) => {
+        Ok((watch, sigs, mentions, n)) => {
             let head = c.cov.read().unwrap().head;
             let body = json!({
                 "chain": id,
@@ -347,6 +369,7 @@ async fn admin_list(State(app): State<Arc<App>>, Query(q): Query<ChainQ>) -> Res
                 "logs": n,
                 "contracts": watch.iter().map(|w| json!({"address": hex::encode(&w.address), "label": w.label, "origin": w.origin, "from": w.from_block, "covered_to": w.covered_to})).collect::<Vec<_>>(),
                 "signatures": sigs.iter().map(|s| json!({"topic0": hex::encode(&s.topic0), "signature": s.label, "covered_to": s.covered_to})).collect::<Vec<_>>(),
+                "mentions": mentions.iter().map(|m| json!({"rule": m.label, "topic0": hex::encode(&m.topic0), "topic": m.pos, "address": hex::encode(&m.address), "from": m.from_block, "covered_to": m.covered_to, "until": m.until})).collect::<Vec<_>>(),
             });
             json_response(StatusCode::OK, body.to_string())
         }

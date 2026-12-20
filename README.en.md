@@ -31,13 +31,14 @@ galeed-logs collects these apps' logs ahead of time. A whole-history read become
 
 ### What it collects
 
-The rules live in [`rules/galeed.toml`](rules/galeed.toml) and are compiled into the binary. Three kinds:
+The rules live in [`rules/galeed.toml`](rules/galeed.toml) and are compiled into the binary. Four kinds:
 
 - **Fixed contracts:** registries, succession book, board, standard contract and the like on each chain. All their logs, from the deploy block.
-- **Event signatures:** `Anchored`, `Seated`, `Opened`, `Posted` and others, whoever emits them, from the chain's earliest deploy block. These answer the queries the apps make without an address, such as finding orders by a seller's key.
-- **Code classes:** an emitter of one of those events whose runtime code hash is in a class (Eravon order instances, company contracts) becomes a fixed contract, and all its logs are kept from its birth block. New orders need no registration; their first log brings them in.
+- **Event signatures:** `Anchored`, `Seated`, `Opened`, `Posted` and others, whoever emits them, from the chain's earliest deploy block. These answer the queries the apps make without an address, such as finding orders by a seller's key. The cross-chain moves the wallets follow are here too: `ETHDepositInitiated` and `ERC20DepositInitiated` on L1 bridges, CCTP `DepositForBurn`, and `MessagePassed` and `WithdrawalInitiated` on L2.
+- **Code classes:** an emitter of one of those events whose runtime code hash is in a class (Eravon order instances, company contracts) becomes a member of the class, and all its logs can be read by its address. New orders need no registration; their first log brings them in. When a class lists every event its code can emit (23 for Eravon order instances), those events are collected by signature and a query by a member's address is answered from them; the follower carries no member addresses, so each round is one request however many orders there are. Members of a class without that list (company contracts) are followed by address from their birth block.
+- **Mentions:** logs of an event whose topic at a given position holds the address of a code-class contract, whoever emits them. One rule today: a token `Transfer` into an Eravon order instance, in any token. An instance's address is fixed by its order before it is deployed, and payment arrives first, a few blocks ahead, so each instance's inflows are kept from a day before its birth: a fixed amount of backfill per order, whatever the chain's length or the number of orders. When an app reads from earlier and names the token, the index checks the address's code and token balance at the block before that day: with no code, nothing could have moved tokens out of it, so a zero balance shows that none arrived earlier, and the query is answered from the database. Mentions are brought to the head every 30 seconds, and at once when a query needs them. Once an order is closed only what leaves it counts, so an instance that emits `Closed` leaves inflow tracking: its inflows are kept up to that block, and a query reaching past it is forwarded upstream. Tracking costs depend only on how many orders are open at once.
 
-An `eth_getLogs` is answered from the database when every address in the filter is collected and covered up to `toBlock`, or when every event signature in the filter is collected and `fromBlock` is not before the start block. Other queries (token `Transfer`, say) are forwarded to upstream nodes, at most 200,000 blocks per request.
+An `eth_getLogs` is answered from the database when every address in the filter is collected and covered up to `toBlock`, or when every event signature in the filter is collected and `fromBlock` is not before the start block, or when every address the filter gives at a mentioned position is collected and `fromBlock` is not before that address's start, or the earlier stretch has been shown empty by the balance check above. Other queries (a token `Transfer` to some other address, say) are forwarded to upstream nodes, at most 200,000 blocks per request.
 
 ### Storage and queries
 
@@ -186,7 +187,7 @@ On `127.0.0.1:8546` only:
 
 | Request | Use |
 |---|---|
-| `GET /admin/watch?chain=<id>` | Contracts and event signatures collected on the chain, how far each is covered, and the log count |
+| `GET /admin/watch?chain=<id>` | Contracts, event signatures and mentions collected on the chain, how far each is covered, and the log count |
 | `POST /admin/watch` `{"chain":1,"address":"0x…","from":123,"label":"…"}` | Add a contract, backfilled from block `from` |
 | `POST /admin/watch` `{"chain":1,"signature":"Event(address,uint256)"}` | Add an event signature, backfilled from the start block |
 | `POST /admin/backup` | Take a snapshot now |

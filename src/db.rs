@@ -39,6 +39,17 @@ CREATE TABLE IF NOT EXISTS sig (
   covered_to  INTEGER NOT NULL,
   PRIMARY KEY (chain_id, topic0)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mention (
+  chain_id    INTEGER NOT NULL,
+  topic0      BLOB    NOT NULL,
+  pos         INTEGER NOT NULL,
+  address     BLOB    NOT NULL,
+  from_block  INTEGER NOT NULL,
+  covered_to  INTEGER NOT NULL,
+  label       TEXT    NOT NULL,
+  until       INTEGER,
+  PRIMARY KEY (chain_id, topic0, pos, address)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS emitter (
   chain_id    INTEGER NOT NULL,
   address     BLOB    NOT NULL,
@@ -70,6 +81,17 @@ CREATE INDEX IF NOT EXISTS log_s2  ON log (chain_id, topic0, topic2, block_num, 
 CREATE INDEX IF NOT EXISTS log_s3  ON log (chain_id, topic0, topic3, block_num, log_index);
 CREATE TABLE IF NOT EXISTS audit (at INTEGER, chain_id INTEGER, kind TEXT, detail TEXT);
 "#;
+
+/// Columns added after a table was first created.
+fn migrate(c: &Connection) -> Result<()> {
+    let has_until: bool = c.query_row("SELECT count(*) FROM pragma_table_info('mention') WHERE name = 'until'", [], |r| {
+        r.get::<_, i64>(0)
+    })? > 0;
+    if !has_until {
+        c.execute("ALTER TABLE mention ADD COLUMN until INTEGER", [])?;
+    }
+    Ok(())
+}
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -103,6 +125,18 @@ pub struct SigRow {
     pub covered_to: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct MentionRow {
+    pub topic0: [u8; 32],
+    pub pos: u8,
+    pub address: [u8; 20],
+    pub from_block: u64,
+    pub covered_to: u64,
+    pub label: String,
+    /// The block whose event ended this entry; nothing after it is kept.
+    pub until: Option<u64>,
+}
+
 pub struct Store {
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
@@ -130,6 +164,7 @@ impl Store {
         let w = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         tune(&w)?;
         w.execute_batch(SCHEMA)?;
+        migrate(&w)?;
         let mut rs = Vec::with_capacity(readers);
         for _ in 0..readers {
             let r = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
@@ -229,6 +264,74 @@ pub fn load_sigs(c: &Connection, chain: u64) -> Result<Vec<SigRow>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+pub fn load_mentions(c: &Connection, chain: u64) -> Result<Vec<MentionRow>> {
+    let mut st = c.prepare("SELECT topic0, pos, address, from_block, covered_to, label, until FROM mention WHERE chain_id = ?")?;
+    let rows = st.query_map([chain as i64], |r| {
+        Ok(MentionRow {
+            topic0: arr(r.get(0)?),
+            pos: r.get::<_, i64>(1)? as u8,
+            address: arr(r.get(2)?),
+            from_block: r.get::<_, i64>(3)? as u64,
+            covered_to: r.get::<_, i64>(4)? as u64,
+            label: r.get(5)?,
+            until: r.get::<_, Option<i64>>(6)?.map(|x| x as u64),
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn add_mention(c: &Connection, chain: u64, topic0: &[u8; 32], pos: u8, address: &[u8; 20], from_block: u64, label: &str) -> Result<bool> {
+    let n = c.execute(
+        "INSERT OR IGNORE INTO mention (chain_id, topic0, pos, address, from_block, covered_to, label) VALUES (?,?,?,?,?,?,?)",
+        params![
+            chain as i64,
+            &topic0[..],
+            pos as i64,
+            &address[..],
+            from_block as i64,
+            from_block.saturating_sub(1) as i64,
+            label
+        ],
+    )?;
+    Ok(n > 0)
+}
+
+/// End a mention entry at `block` (an earlier end wins).
+pub fn end_mention(c: &Connection, chain: u64, topic0: &[u8; 32], pos: u8, address: &[u8; 20], block: u64) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE mention SET until = ? WHERE chain_id = ? AND topic0 = ? AND pos = ? AND address = ? AND (until IS NULL OR until > ?)",
+        params![block as i64, chain as i64, &topic0[..], pos as i64, &address[..], block as i64],
+    )? > 0)
+}
+
+/// End every open entry of a mention rule whose address has already emitted `until_topic0`.
+pub fn end_mentions_from_log(c: &Connection, chain: u64, topic0: &[u8; 32], pos: u8, until_topic0: &[u8; 32]) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE mention SET until = (SELECT min(block_num) FROM log INDEXED BY log_at0
+             WHERE log.chain_id = mention.chain_id AND log.address = mention.address AND log.topic0 = ?1)
+         WHERE chain_id = ?2 AND topic0 = ?3 AND pos = ?4 AND until IS NULL
+           AND EXISTS (SELECT 1 FROM log INDEXED BY log_at0
+             WHERE log.chain_id = mention.chain_id AND log.address = mention.address AND log.topic0 = ?1)",
+        params![&until_topic0[..], chain as i64, &topic0[..], pos as i64],
+    )?)
+}
+
+/// Contracts of a code class with their birth blocks (their label is the class name).
+pub fn watched_of_class(c: &Connection, chain: u64, class: &str) -> Result<Vec<([u8; 20], u64)>> {
+    let mut st = c.prepare("SELECT address, from_block FROM watch WHERE chain_id = ? AND origin IN ('code', 'member') AND label = ?")?;
+    let rows = st.query_map(params![chain as i64, class], |r| Ok((arr::<20>(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// A class whose events are collected by signature: its contracts become members, answered
+/// from those signatures and no longer followed by address. Returns how many changed.
+pub fn make_members(c: &Connection, chain: u64, class: &str) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE watch SET origin = 'member' WHERE chain_id = ? AND origin = 'code' AND label = ?",
+        params![chain as i64, class],
+    )?)
+}
+
 pub fn add_watch(c: &Connection, chain: u64, address: &[u8; 20], from_block: u64, origin: &str, label: &str) -> Result<bool> {
     let n = c.execute(
         "INSERT OR IGNORE INTO watch (chain_id, address, from_block, covered_to, origin, label, added_at) VALUES (?,?,?,?,?,?,?)",
@@ -319,6 +422,12 @@ pub fn commit_backfill(c: &mut Connection, chain: u64, logs: &[Log], keys: &Keys
                 st.execute(params![covered_to as i64, chain as i64, &x[..], covered_to as i64])?;
             }
         }
+        Keys::Mention { topic0, pos, addrs } => {
+            let mut st = tx.prepare("UPDATE mention SET covered_to = ? WHERE chain_id = ? AND topic0 = ? AND pos = ? AND address = ? AND covered_to < ?")?;
+            for x in addrs {
+                st.execute(params![covered_to as i64, chain as i64, &topic0[..], *pos as i64, &x[..], covered_to as i64])?;
+            }
+        }
     }
     tx.commit()?;
     Ok(())
@@ -337,10 +446,23 @@ pub fn rollback(c: &mut Connection, chain: u64, to: u64, to_hash: &[u8; 32]) -> 
     let tx = c.transaction()?;
     let n = tx.execute("DELETE FROM log WHERE chain_id = ? AND block_num > ?", params![chain as i64, to as i64])?;
     tx.execute(
-        "DELETE FROM watch WHERE chain_id = ? AND origin = 'code' AND from_block > ?",
+        "DELETE FROM watch WHERE chain_id = ? AND origin IN ('code', 'member') AND from_block > ?",
         params![chain as i64, to as i64],
     )?;
     tx.execute("DELETE FROM emitter WHERE chain_id = ? AND first_block > ?", params![chain as i64, to as i64])?;
+    // Mentions of code-class contracts that were just dropped go with them.
+    tx.execute(
+        "DELETE FROM mention WHERE chain_id = ?1 AND address NOT IN (SELECT address FROM watch WHERE chain_id = ?1)",
+        params![chain as i64],
+    )?;
+    tx.execute(
+        "UPDATE mention SET covered_to = ? WHERE chain_id = ? AND covered_to > ?",
+        params![to as i64, chain as i64, to as i64],
+    )?;
+    tx.execute(
+        "UPDATE mention SET until = NULL WHERE chain_id = ? AND until > ?",
+        params![chain as i64, to as i64],
+    )?;
     tx.execute(
         "UPDATE watch SET covered_to = ? WHERE chain_id = ? AND covered_to > ?",
         params![to as i64, chain as i64, to as i64],
@@ -511,6 +633,7 @@ pub fn snapshot(path: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hex;
     use std::path::PathBuf;
 
     fn store() -> (Arc<Store>, PathBuf) {
@@ -609,6 +732,116 @@ mod tests {
             assert!(plan.contains(want), "{want}: {plan}");
             assert!(!plan.contains("SCAN log"), "{want} scans: {plan}");
         }
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn log(block: u64, idx: u64, address: [u8; 20], topics: Vec<[u8; 32]>) -> Log {
+        Log {
+            block_num: block,
+            log_index: idx,
+            block_hash: [block as u8; 32],
+            block_ts: None,
+            tx_hash: [1u8; 32],
+            tx_index: 0,
+            address,
+            topics,
+            data: vec![],
+        }
+    }
+
+    #[test]
+    fn mentions_advance_roll_back_and_answer() {
+        let (s, dir) = store();
+        let mut c = s.writer.lock().unwrap();
+        let t0 = [7u8; 32];
+        let (old, young, token) = ([1u8; 20], [2u8; 20], [9u8; 20]);
+        insert_chain(
+            &c,
+            1,
+            &ChainRow {
+                start_block: 10,
+                head_num: 100,
+                head_hash: [0; 32],
+                final_num: 50,
+                final_hash: [0; 32],
+            },
+        )
+        .unwrap();
+        // An instance born at 40 and one born at 80, both held from 10.
+        add_watch(&c, 1, &old, 40, "code", "k").unwrap();
+        add_watch(&c, 1, &young, 80, "code", "k").unwrap();
+        assert_eq!(watched_of_class(&c, 1, "k").unwrap().len(), 2);
+        assert!(add_mention(&c, 1, &t0, 2, &old, 10, "m").unwrap());
+        assert!(!add_mention(&c, 1, &t0, 2, &old, 10, "m").unwrap());
+        add_mention(&c, 1, &t0, 2, &young, 10, "m").unwrap();
+        let keys = Keys::Mention {
+            topic0: t0,
+            pos: 2,
+            addrs: vec![old, young],
+        };
+        let into = |a: [u8; 20]| hex::address_topic(&a);
+        let logs = vec![
+            log(30, 0, token, vec![t0, into(token), into(old)]),
+            log(70, 0, token, vec![t0, into(token), into(young)]),
+        ];
+        commit_backfill(&mut c, 1, &logs, &keys, 100).unwrap();
+        // The follower leaves mentions alone; the mention lane commits them like a backfill.
+        commit_follow(&mut c, 1, &[], 100, 101, &[0; 32]).unwrap();
+        assert!(load_mentions(&c, 1).unwrap().iter().all(|r| r.covered_to == 100));
+        commit_backfill(&mut c, 1, &[log(101, 0, token, vec![t0, into(token), into(young)])], &keys, 101).unwrap();
+        let m = load_mentions(&c, 1).unwrap();
+        assert!(m.iter().all(|r| r.covered_to == 101 && r.from_block == 10 && r.label == "m"));
+        // An instance that emits Closed at 90 ends its entry there; a reorg below it reopens it.
+        let closed = [3u8; 32];
+        insert_logs(&c, 1, &[log(90, 1, young, vec![closed])]).unwrap();
+        assert_eq!(end_mentions_from_log(&c, 1, &t0, 2, &closed).unwrap(), 1);
+        assert_eq!(end_mentions_from_log(&c, 1, &t0, 2, &closed).unwrap(), 0);
+        let until = |c: &Connection| load_mentions(c, 1).unwrap().into_iter().map(|m| (m.address, m.until)).collect::<Vec<_>>();
+        assert_eq!(until(&c), vec![(old, None), (young, Some(90))]);
+        assert!(!end_mention(&c, 1, &t0, 2, &young, 95).unwrap());
+        assert!(end_mention(&c, 1, &t0, 2, &old, 99).unwrap());
+        // A class collected by signature turns its contracts into members, births kept.
+        assert_eq!(make_members(&c, 1, "k").unwrap(), 2);
+        assert_eq!(watched_of_class(&c, 1, "k").unwrap(), vec![(old, 40), (young, 80)]);
+        assert!(load_watch(&c, 1).unwrap().iter().all(|w| w.origin == "member"));
+        let f = Filter {
+            addresses: vec![],
+            topics: vec![Some(vec![t0]), None, Some(vec![into(young)])],
+            from: 10,
+            to: 101,
+        };
+        match query(&c, 1, &f).unwrap() {
+            QueryOut::Rows(r) => assert_eq!(r.iter().map(|l| l.block_num).collect::<Vec<_>>(), vec![70, 101]),
+            QueryOut::TooMany => panic!(),
+        }
+        // A reorg back to 60 drops the instance born at 80 and its mentions; the other is cut back.
+        rollback(&mut c, 1, 60, &[0; 32]).unwrap();
+        let m = load_mentions(&c, 1).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].address, m[0].covered_to, m[0].until), (old, 60, None));
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_older_mention_table_gains_its_until_column() {
+        let dir = std::env::temp_dir().join(format!("galeed-logs-mig-{}-{}", std::process::id(), rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE mention (chain_id INTEGER NOT NULL, topic0 BLOB NOT NULL, pos INTEGER NOT NULL, address BLOB NOT NULL,
+                 from_block INTEGER NOT NULL, covered_to INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY (chain_id, topic0, pos, address)) WITHOUT ROWID;",
+            )
+            .unwrap();
+            c.execute("INSERT INTO mention VALUES (1, x'07', 2, x'05', 10, 20, 'm')", []).unwrap();
+        }
+        let s = Store::open(&p, 1).unwrap();
+        let c = s.writer.lock().unwrap();
+        let m = load_mentions(&c, 1).unwrap();
+        assert_eq!((m.len(), m[0].until), (1, None));
         drop(c);
         let _ = std::fs::remove_dir_all(dir);
     }

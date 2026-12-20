@@ -202,6 +202,16 @@ impl Client {
         parse_header(&v).ok_or_else(|| UpErr::Failed(format!("{} has no block {block}", u.host)))
     }
 
+    /// `token.balanceOf(holder)` at `block`, the raw return data.
+    pub async fn balance_of(&self, u: &Upstream, token: &[u8; 20], holder: &[u8; 20], block: &str) -> Result<Vec<u8>, UpErr> {
+        let mut data = String::from("0x70a08231");
+        data.push_str(&hex::encode(&hex::address_topic(holder))[2..]);
+        let v = self.call(u, "eth_call", json!([{"to": hex::encode(token), "data": data}, block])).await?;
+        v.as_str()
+            .and_then(hex::decode)
+            .ok_or_else(|| UpErr::Failed(format!("{} answered eth_call without hex data", u.host)))
+    }
+
     pub async fn code(&self, u: &Upstream, address: &[u8; 20], block: &str) -> Result<Vec<u8>, UpErr> {
         let v = self.call(u, "eth_getCode", json!([hex::encode(address), block])).await?;
         v.as_str()
@@ -225,6 +235,12 @@ impl Client {
             Keys::Topics(t) => {
                 json!({"topics": [t.iter().map(|x| hex::encode(x)).collect::<Vec<_>>()], "fromBlock": hex::quantity(from), "toBlock": hex::quantity(to)})
             }
+            Keys::Mention { topic0, pos, addrs } => {
+                let mut topics = vec![Value::String(hex::encode(topic0))];
+                topics.resize(*pos as usize, Value::Null);
+                topics.push(Value::Array(addrs.iter().map(|a| Value::String(hex::encode(&hex::address_topic(a)))).collect()));
+                json!({"topics": topics, "fromBlock": hex::quantity(from), "toBlock": hex::quantity(to)})
+            }
         };
         let v = self.call_within(u, "eth_getLogs", json!([filter]), deadline).await?;
         let arr = v
@@ -240,6 +256,9 @@ impl Client {
             let ok = match keys {
                 Keys::Addresses(a) => a.contains(&l.address),
                 Keys::Topics(t) => l.topics.first().is_some_and(|t0| t.contains(t0)),
+                Keys::Mention { topic0, pos, addrs } => {
+                    l.topics.first() == Some(topic0) && l.topics.get(*pos as usize).is_some_and(|t| addrs.iter().any(|a| hex::address_topic(a) == *t))
+                }
             };
             if !ok {
                 return Err(UpErr::Failed(format!("{} answered a log that does not match the filter", u.host)));
@@ -284,6 +303,12 @@ pub fn parse_header(v: &Value) -> Option<Header> {
 pub enum Keys {
     Addresses(Vec<[u8; 20]>),
     Topics(Vec<[u8; 32]>),
+    /// Logs of `topic0` whose topic at `pos` is one of `addrs`, whoever emits them.
+    Mention {
+        topic0: [u8; 32],
+        pos: u8,
+        addrs: Vec<[u8; 20]>,
+    },
 }
 
 /// An ordered list of upstreams with a current choice that fails over and drifts back

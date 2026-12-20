@@ -1,14 +1,14 @@
 //! One chain: coverage, head follower, backfill, promotion of code classes.
 
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::alarm::Alarms;
-use crate::config::{Birth, ChainConfig, ChainRules};
+use crate::config::{Birth, ChainConfig, ChainRules, Mention};
 use crate::db::{self, ChainRow, Store};
 use crate::hex;
 use crate::log::{Filter, Log};
@@ -28,6 +28,53 @@ pub struct Coverage {
     pub watch: HashMap<[u8; 20], (u64, u64)>,
     /// topic0 -> covered_to
     pub sigs: HashMap<[u8; 32], u64>,
+    /// (topic0, topic position, mentioned address) -> (from_block, covered_to)
+    pub mentions: HashMap<MKey, (u64, u64)>,
+    /// Members of classes collected by signature: address -> every topic0 a member can emit.
+    pub members: HashMap<[u8; 20], Arc<Vec<[u8; 32]>>>,
+    /// Mention rules (topic0, position) whose earlier emptiness an ERC-20 balance can show.
+    pub provable: HashSet<([u8; 32], u8)>,
+    /// (mention entry, token): the entry's address had no code and none of the token at the
+    /// block before the entry's start, so no transfer of that token reached it earlier.
+    pub proofs: HashSet<(MKey, [u8; 20])>,
+    /// Mention entries ended by their rule's `until` event, with that event's block. They are
+    /// kept up to it and followed no further.
+    pub ended: HashMap<MKey, u64>,
+}
+
+/// Mention entries this close to the head are kept up by the mention lane; further behind,
+/// by the backfiller.
+pub const NEAR: u64 = 5_000;
+
+/// How often the mention lane runs. Queries that need it sooner run it themselves.
+const MENTION_EVERY: Duration = Duration::from_secs(30);
+
+/// Most tokens checked for one query's proofs.
+const PROOF_TOKENS: usize = 8;
+
+/// Where a contract born at `birth` starts its mentions under rule `m`.
+pub fn mention_from(m: &Mention, birth: u64, start: u64) -> u64 {
+    let floor = m.since.unwrap_or(start);
+    match m.lookback {
+        Some(lb) => birth.saturating_sub(lb).max(floor),
+        None => floor,
+    }
+}
+
+/// A mention entry: logs of a topic0 whose topic at a position names an address.
+pub type MKey = ([u8; 32], u8, [u8; 20]);
+
+/// A mention rule's topic0 and position.
+type MGroup = ([u8; 32], u8);
+
+/// The address in an indexed address topic, if the topic is one.
+fn topic_address(t: &[u8; 32]) -> Option<[u8; 20]> {
+    if t[..12].iter().any(|b| *b != 0) {
+        return None;
+    }
+    let mut a = [0u8; 20];
+    a.copy_from_slice(&t[12..]);
+    Some(a)
 }
 
 impl Coverage {
@@ -36,15 +83,86 @@ impl Coverage {
         if f.to > self.head {
             return false;
         }
-        if !f.addresses.is_empty() && f.addresses.iter().all(|a| self.watch.get(a).is_some_and(|(_, cov)| *cov >= f.to)) {
+        if !f.addresses.is_empty() && f.addresses.iter().all(|a| self.address_held(a, f.to)) {
             return true;
         }
         if let Some(Some(t0s)) = f.topics.first() {
             if f.from >= self.start_block && t0s.iter().all(|t| self.sigs.get(t).is_some_and(|cov| *cov >= f.to)) {
                 return true;
             }
+            if !t0s.is_empty() && t0s.iter().all(|t0| self.mention_answers(t0, f)) {
+                return true;
+            }
         }
         false
+    }
+
+    /// All logs of `a` up to `to` are held: it is a watched contract covered that far, or a
+    /// member of a class whose every event is collected that far.
+    fn address_held(&self, a: &[u8; 20], to: u64) -> bool {
+        self.watch.get(a).is_some_and(|(_, cov)| *cov >= to)
+            || self
+                .members
+                .get(a)
+                .is_some_and(|ev| ev.iter().all(|t| self.sigs.get(t).is_some_and(|c| *c >= to)))
+    }
+
+    /// Every value the filter gives at some topic position is an address whose mentions
+    /// under `t0` at that position are held over the filter's whole range.
+    fn mention_answers(&self, t0: &[u8; 32], f: &Filter) -> bool {
+        (1..=3u8).any(|pos| {
+            let Some(Some(list)) = f.topics.get(pos as usize) else { return false };
+            !list.is_empty()
+                && list.iter().all(|t| {
+                    topic_address(t).is_some_and(|a| {
+                        let k = (*t0, pos, a);
+                        self.mentions
+                            .get(&k)
+                            .is_some_and(|(from, cov)| *cov >= f.to && (f.from >= *from || self.proven(&k, f)))
+                    })
+                })
+        })
+    }
+
+    /// The filter names tokens, and for each a proof says none reached the entry's address
+    /// before the entry's start.
+    fn proven(&self, k: &MKey, f: &Filter) -> bool {
+        !f.addresses.is_empty() && self.provable.contains(&(k.0, k.1)) && f.addresses.iter().all(|tok| self.proofs.contains(&(*k, *tok)))
+    }
+
+    /// A filter the mentions will answer once the mention lane has run and any proofs are in:
+    /// the entries it reads, with their starts. None when some entry is missing, still being
+    /// backfilled, or starts after `fromBlock` with no way to show the earlier part empty.
+    pub fn mention_entries(&self, f: &Filter) -> Option<Vec<(MKey, u64)>> {
+        let Some(Some(t0s)) = f.topics.first() else { return None };
+        if t0s.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for t0 in t0s {
+            let found = (1..=3u8).find_map(|pos| {
+                let Some(Some(list)) = f.topics.get(pos as usize) else { return None };
+                if list.is_empty() {
+                    return None;
+                }
+                let mut v = Vec::new();
+                for t in list {
+                    let k = (*t0, pos, topic_address(t)?);
+                    let (from, cov) = self.mentions.get(&k)?;
+                    // Ended short of the filter, or still far behind: not for the lane.
+                    if self.ended.contains_key(&k) && *cov < f.to || cov + NEAR < self.head {
+                        return None;
+                    }
+                    if f.from < *from && (f.addresses.is_empty() || !self.provable.contains(&(k.0, k.1))) {
+                        return None;
+                    }
+                    v.push((k, *from));
+                }
+                Some(v)
+            })?;
+            out.extend(found);
+        }
+        Some(out)
     }
 
     fn caught_up(&self) -> (Vec<[u8; 20]>, Vec<[u8; 32]>) {
@@ -184,6 +302,25 @@ impl Chain {
                 for e in &rules.events {
                     n += db::add_sig(c, id, &e.topic0, &e.signature, start)? as usize;
                 }
+                for k in &rules.classes {
+                    if k.events.is_empty() {
+                        // Followed by address again: backfill picks up from where each stopped.
+                        c.execute(
+                            "UPDATE watch SET origin = 'code' WHERE chain_id = ? AND origin = 'member' AND label = ?",
+                            rusqlite::params![id as i64, &k.name],
+                        )?;
+                    } else {
+                        db::make_members(c, id, &k.name)?;
+                    }
+                }
+                for m in &rules.mentions {
+                    for (a, birth) in db::watched_of_class(c, id, &m.class)? {
+                        n += db::add_mention(c, id, &m.topic0, m.pos, &a, mention_from(m, birth, start), &m.name)? as usize;
+                    }
+                    if let Some(u) = &m.until {
+                        db::end_mentions_from_log(c, id, &m.topic0, m.pos, u)?;
+                    }
+                }
                 Ok(n)
             })
             .await?;
@@ -197,13 +334,14 @@ impl Chain {
     /// Rebuild the in-memory coverage from the database.
     pub async fn reload(self: &Arc<Self>) -> Result<()> {
         let id = self.id;
-        let (row, watch, sigs) = self
+        let (row, watch, sigs, mentions) = self
             .store
             .read(move |c| {
                 Ok((
                     db::load_chain(c, id)?.ok_or_else(|| anyhow!("chain row missing"))?,
                     db::load_watch(c, id)?,
                     db::load_sigs(c, id)?,
+                    db::load_mentions(c, id)?,
                 ))
             })
             .await?;
@@ -215,11 +353,35 @@ impl Chain {
             final_hash: row.final_hash,
             ..Default::default()
         };
+        let class_events: HashMap<String, Arc<Vec<[u8; 32]>>> = {
+            let r = self.rules.read().unwrap();
+            for m in r.mentions.iter().filter(|m| m.prove_balance) {
+                cov.provable.insert((m.topic0, m.pos));
+            }
+            r.classes
+                .iter()
+                .filter(|k| !k.events.is_empty())
+                .map(|k| (k.name.clone(), Arc::new(k.events.clone())))
+                .collect()
+        };
         for w in watch {
-            cov.watch.insert(w.address, (w.from_block, w.covered_to));
+            match (w.origin.as_str(), class_events.get(&w.label)) {
+                ("member", Some(ev)) => {
+                    cov.members.insert(w.address, ev.clone());
+                }
+                _ => {
+                    cov.watch.insert(w.address, (w.from_block, w.covered_to));
+                }
+            }
         }
         for s in sigs {
             cov.sigs.insert(s.topic0, s.covered_to);
+        }
+        for m in mentions {
+            cov.mentions.insert((m.topic0, m.pos, m.address), (m.from_block, m.covered_to));
+            if let Some(u) = m.until {
+                cov.ended.insert((m.topic0, m.pos, m.address), u);
+            }
         }
         *self.cov.write().unwrap() = cov;
         Ok(())
@@ -248,6 +410,7 @@ impl Chain {
     // ------------------------------------------------------------ follower
 
     pub async fn follow(self: Arc<Self>) {
+        let mut lane = Instant::now();
         while !self.stopped() {
             let again = {
                 let _g = self.lock.lock().await;
@@ -265,6 +428,12 @@ impl Chain {
                 }
             };
             self.maybe_update_final().await;
+            if lane.elapsed() >= MENTION_EVERY {
+                lane = Instant::now();
+                if let Err(e) = self.mention_lane().await {
+                    tracing::warn!(chain = self.id, "mentions: {e}");
+                }
+            }
             if !again {
                 tokio::select! {
                     _ = tokio::time::sleep(self.poll) => {}
@@ -413,6 +582,7 @@ impl Chain {
             c.head_hash = end_header.hash;
         }
         self.promote(&logs).await;
+        self.end_mentions(&logs).await;
         self.mark_behind(end < latest.number);
         self.status.lock().unwrap().last_error = None;
         Ok(end < latest.number)
@@ -450,6 +620,9 @@ impl Chain {
             }
             for v in c.sigs.values_mut() {
                 *v = (*v).min(fnum);
+            }
+            for v in c.mentions.values_mut() {
+                v.1 = v.1.min(fnum);
             }
             c.head = fnum;
             c.head_hash = fhash;
@@ -519,8 +692,17 @@ impl Chain {
             let c = self.cov.read().unwrap();
             let lag_a: Vec<([u8; 20], u64)> = c.watch.iter().filter(|(_, (_, cov))| *cov < c.head).map(|(k, (_, cov))| (*k, *cov)).collect();
             let lag_t: Vec<([u8; 32], u64)> = c.sigs.iter().filter(|(_, cov)| **cov < c.head).map(|(k, cov)| (*k, *cov)).collect();
-            self.status.lock().unwrap().lagging_entries = lag_a.len() + lag_t.len();
-            plan(&lag_a, &lag_t, c.head)
+            let lag_m: Vec<(MKey, u64)> = c
+                .mentions
+                .iter()
+                .filter(|(k, (_, cov))| match c.ended.get(*k) {
+                    Some(until) => cov < until,
+                    None => cov + NEAR < c.head,
+                })
+                .map(|(k, (_, cov))| (*k, *cov))
+                .collect();
+            self.status.lock().unwrap().lagging_entries = lag_a.len() + lag_t.len() + lag_m.len();
+            plan(&lag_a, &lag_t, &lag_m, c.head)
         };
         let Some(job) = job else { return Ok(false) };
         let reaches_head = {
@@ -571,17 +753,80 @@ impl Chain {
                         }
                     }
                 }
+                Keys::Mention { topic0, pos, addrs } => {
+                    for a in addrs {
+                        if let Some(v) = c.mentions.get_mut(&(*topic0, *pos, *a)) {
+                            v.1 = v.1.max(to);
+                        }
+                    }
+                }
             }
         }
         self.promote(&logs).await;
+        self.end_mentions(&logs).await;
         Ok(())
+    }
+
+    /// A mentioned contract that emits its rule's `until` event ends that entry at the block.
+    async fn end_mentions(self: &Arc<Self>, logs: &[Log]) {
+        let rules: Vec<([u8; 32], u8, [u8; 32])> = self
+            .rules
+            .read()
+            .unwrap()
+            .mentions
+            .iter()
+            .filter_map(|m| m.until.map(|u| (m.topic0, m.pos, u)))
+            .collect();
+        if rules.is_empty() {
+            return;
+        }
+        let mut ends: Vec<(MKey, u64)> = Vec::new();
+        {
+            let c = self.cov.read().unwrap();
+            for l in logs {
+                let Some(t0) = l.topics.first() else { continue };
+                for (topic0, pos, u) in &rules {
+                    let k = (*topic0, *pos, l.address);
+                    if u == t0 && c.mentions.contains_key(&k) && c.ended.get(&k).map_or(true, |b| *b > l.block_num) {
+                        ends.push((k, l.block_num));
+                    }
+                }
+            }
+        }
+        if ends.is_empty() {
+            return;
+        }
+        let id = self.id;
+        let e2 = ends.clone();
+        let res = self
+            .store
+            .write(move |c| {
+                for ((t0, pos, a), b) in &e2 {
+                    db::end_mention(c, id, t0, *pos, a, *b)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(chain = id, "mentions: {e}");
+            return;
+        }
+        let mut c = self.cov.write().unwrap();
+        for (k, b) in ends {
+            let e = c.ended.entry(k).or_insert(b);
+            *e = (*e).min(b);
+        }
     }
 
     // ------------------------------------------------------------ promotion
 
     /// Emitters of class events whose code hash is in a class become watched contracts.
     async fn promote(self: &Arc<Self>, logs: &[Log]) {
-        let classes = self.rules.read().unwrap().classes.clone();
+        let (classes, mentions) = {
+            let r = self.rules.read().unwrap();
+            (r.classes.clone(), r.mentions.clone())
+        };
+        let start = self.cov.read().unwrap().start_block;
         if classes.is_empty() {
             return;
         }
@@ -590,7 +835,7 @@ impl Chain {
             let c = self.cov.read().unwrap();
             for l in logs {
                 let Some(t0) = l.topics.first() else { continue };
-                if c.watch.contains_key(&l.address) || !classes.iter().any(|k| k.via.contains(t0)) {
+                if c.watch.contains_key(&l.address) || c.members.contains_key(&l.address) || !classes.iter().any(|k| k.via.contains(t0)) {
                     continue;
                 }
                 cand.entry(l.address).or_insert((l.block_num, *t0));
@@ -642,12 +887,29 @@ impl Chain {
                 None => None,
             };
             let label = class.as_ref().map(|k| k.name.clone()).unwrap_or_default();
+            // Mentions of this contract, kept from each rule's own start (it may receive
+            // before it is born, at an address known in advance).
+            let mine: Vec<(MKey, u64, String)> = match birth {
+                Some(b) => mentions
+                    .iter()
+                    .filter(|m| m.class == label)
+                    .map(|m| ((m.topic0, m.pos, addr), mention_from(m, b, start), m.name.clone()))
+                    .collect(),
+                None => Vec::new(),
+            };
+            // A class collected by signature makes its contracts members, not watched contracts.
+            let member_events = class.as_ref().filter(|k| !k.events.is_empty()).map(|k| Arc::new(k.events.clone()));
+            let origin = if member_events.is_some() { "member" } else { "code" };
+            let mine2 = mine.clone();
             let res = self
                 .store
                 .write(move |c| {
                     db::add_emitter(c, id, &addr, &hash, seen)?;
                     if let Some(b) = birth {
-                        db::add_watch(c, id, &addr, b, "code", &label)?;
+                        db::add_watch(c, id, &addr, b, origin, &label)?;
+                        for ((t0, pos, a), from, name) in &mine2 {
+                            db::add_mention(c, id, t0, *pos, a, *from, name)?;
+                        }
                         db::audit(c, id, "promote", &format!("{} {label} from {b}", hex::encode(&addr)))?;
                     }
                     Ok(())
@@ -658,7 +920,18 @@ impl Chain {
                 continue;
             }
             if let Some(b) = birth {
-                self.cov.write().unwrap().watch.insert(addr, (b, b.saturating_sub(1)));
+                let mut c = self.cov.write().unwrap();
+                match member_events {
+                    Some(ev) => {
+                        c.members.insert(addr, ev);
+                    }
+                    None => {
+                        c.watch.insert(addr, (b, b.saturating_sub(1)));
+                    }
+                }
+                for (k, from, _) in mine {
+                    c.mentions.entry(k).or_insert((from, from.saturating_sub(1)));
+                }
                 promoted += 1;
             }
         }
@@ -687,6 +960,83 @@ impl Chain {
             }
         }
         Ok(lo)
+    }
+
+    // ------------------------------------------------------------ mentions
+
+    /// Bring every mention entry near the head up to it: one eth_getLogs per thousand
+    /// mentioned addresses, run every `MENTION_EVERY` and whenever a query needs it.
+    pub async fn mention_lane(self: &Arc<Self>) -> Result<(), String> {
+        let _g = self.lock.lock().await;
+        let (head, jobs) = {
+            let c = self.cov.read().unwrap();
+            let mut groups: BTreeMap<MGroup, Vec<([u8; 20], u64)>> = BTreeMap::new();
+            for ((t0, pos, a), (_, cov)) in &c.mentions {
+                if *cov < c.head && cov + NEAR >= c.head && !c.ended.contains_key(&(*t0, *pos, *a)) {
+                    groups.entry((*t0, *pos)).or_default().push((*a, *cov));
+                }
+            }
+            let mut jobs = Vec::new();
+            for ((topic0, pos), mut v) in groups {
+                v.sort_by_key(|(a, cov)| (*cov, *a));
+                for chunk in v.chunks(MENTION_FAN) {
+                    let from = chunk.iter().map(|(_, cov)| cov + 1).min().unwrap_or(c.head);
+                    jobs.push((
+                        Keys::Mention {
+                            topic0,
+                            pos,
+                            addrs: chunk.iter().map(|(a, _)| *a).collect(),
+                        },
+                        from,
+                    ));
+                }
+            }
+            (c.head, jobs)
+        };
+        for (keys, from) in jobs {
+            let logs = fetch_range(&self.client, &self.main, &keys, from, head, BULK).await?;
+            self.commit_backfill(logs, keys, head).await?;
+        }
+        Ok(())
+    }
+
+    /// For each entry that starts after the filter's `fromBlock` and each token the filter
+    /// names, show that no transfer of the token reached the entry's address earlier: at the
+    /// block before the entry's start the address had no code (so nothing could have moved
+    /// tokens out of it) and a zero balance of the token.
+    pub async fn prove_empty(self: &Arc<Self>, f: &Filter, entries: &[(MKey, u64)]) {
+        for (k, from) in entries {
+            if f.from >= *from || *from == 0 {
+                continue;
+            }
+            for tok in f.addresses.iter().take(PROOF_TOKENS) {
+                if self.cov.read().unwrap().proofs.contains(&(*k, *tok)) {
+                    continue;
+                }
+                let (holder, token, at) = (k.2, *tok, hex::quantity(from - 1));
+                let me = self.clone();
+                let at2 = at.clone();
+                let code = first_ok(&self.archive, move |u| {
+                    let me = me.clone();
+                    let at = at2.clone();
+                    async move { me.client.code(&u, &holder, &at).await }
+                })
+                .await;
+                if !matches!(&code, Ok(c) if c.is_empty()) {
+                    continue;
+                }
+                let me = self.clone();
+                let balance = first_ok(&self.archive, move |u| {
+                    let me = me.clone();
+                    let at = at.clone();
+                    async move { me.client.balance_of(&u, &token, &holder, &at).await }
+                })
+                .await;
+                if matches!(&balance, Ok(b) if b.len() == 32 && b.iter().all(|x| *x == 0)) {
+                    self.cov.write().unwrap().proofs.insert((*k, token));
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ reconcile
@@ -727,11 +1077,13 @@ impl Chain {
             return Ok(None);
         };
         let single = UpstreamSet::new(vec![self.main.list[other].clone()]);
-        let (addrs, topics): (Vec<[u8; 20]>, Vec<[u8; 32]>) = {
+        let (addrs, topics, mentions): (Vec<[u8; 20]>, Vec<[u8; 32]>, Vec<Keys>) = {
             let c = self.cov.read().unwrap();
             (
                 c.watch.iter().filter(|(_, (_, cov))| *cov >= to).map(|(k, _)| *k).collect(),
                 c.sigs.iter().filter(|(_, cov)| **cov >= to).map(|(k, _)| *k).collect(),
+                // Only entries held over the whole stretch.
+                mention_keys(c.mentions.iter().filter(|(_, (f, cov))| *f <= from && *cov >= to).map(|(k, _)| *k)),
             )
         };
         let mut checks: Vec<(Keys, Filter)> = Vec::new();
@@ -756,6 +1108,19 @@ impl Chain {
                     to,
                 },
             ));
+        }
+        for keys in mentions {
+            let Keys::Mention { topic0, pos, addrs } = &keys else { continue };
+            let mut topics: Vec<Option<Vec<[u8; 32]>>> = vec![Some(vec![*topic0])];
+            topics.resize(*pos as usize, None);
+            topics.push(Some(addrs.iter().map(hex::address_topic).collect()));
+            let f = Filter {
+                addresses: vec![],
+                topics,
+                from,
+                to,
+            };
+            checks.push((keys, f));
         }
         for (keys, f) in checks {
             let theirs = fetch_range(&self.client, &single, &keys, from, to, BULK).await?;
@@ -804,6 +1169,26 @@ impl Chain {
     }
 }
 
+/// Group mention entries by topic0 and position, in chunks of at most `MENTION_FAN` addresses.
+fn mention_keys(entries: impl Iterator<Item = MKey>) -> Vec<Keys> {
+    let mut groups: BTreeMap<([u8; 32], u8), Vec<[u8; 20]>> = BTreeMap::new();
+    for (t0, pos, a) in entries {
+        groups.entry((t0, pos)).or_default().push(a);
+    }
+    let mut out = Vec::new();
+    for ((topic0, pos), mut addrs) in groups {
+        addrs.sort();
+        for chunk in addrs.chunks(MENTION_FAN) {
+            out.push(Keys::Mention {
+                topic0,
+                pos,
+                addrs: chunk.to_vec(),
+            });
+        }
+    }
+    out
+}
+
 fn dedup(logs: &mut Vec<Log>) {
     logs.sort_by_key(|l| (l.block_num, l.log_index));
     logs.dedup_by_key(|l| (l.block_num, l.log_index));
@@ -818,6 +1203,9 @@ struct Job {
 
 /// Most addresses sent in one eth_getLogs.
 const MAX_KEYS: usize = 200;
+
+/// Most mentioned addresses sent in one topic position of an eth_getLogs.
+const MENTION_FAN: usize = 1000;
 
 /// How often the other upstreams are asked while the index head keeps moving.
 const HEAD_CHECK: Duration = Duration::from_secs(10);
@@ -862,9 +1250,33 @@ fn lagging(cur: usize, prev: &[Option<u64>], now: &[Option<u64>]) -> Option<(usi
 /// or the head, and take every lagging entry whose coverage lies below the segment's end.
 /// Entries already covered past `c` read a stretch twice; the duplicates are dropped on insert,
 /// and groups that started at different blocks merge at once.
-fn plan(lag_a: &[([u8; 20], u64)], lag_t: &[([u8; 32], u64)], head: u64) -> Option<Job> {
+fn plan(lag_a: &[([u8; 20], u64)], lag_t: &[([u8; 32], u64)], lag_m: &[(MKey, u64)], head: u64) -> Option<Job> {
     let min_a = lag_a.iter().map(|(_, c)| *c).min();
     let min_t = lag_t.iter().map(|(_, c)| *c).min();
+    let min_m = lag_m.iter().map(|(k, c)| (*c, k.0, k.1)).min();
+    let lowest = [min_a, min_t, min_m.map(|m| m.0)].into_iter().flatten().min()?;
+    if min_a != Some(lowest) && min_t != Some(lowest) {
+        // The mention group (topic0, position) with the lowest coverage, and every lagging
+        // entry of that group below the segment's end.
+        let (c, topic0, pos) = min_m.unwrap();
+        let to = head.min(c + COMMIT_SPAN);
+        let mut v: Vec<([u8; 20], u64)> = lag_m
+            .iter()
+            .filter(|((t, p, _), x)| *t == topic0 && *p == pos && *x < to)
+            .map(|((_, _, a), x)| (*a, *x))
+            .collect();
+        v.sort_by_key(|(a, x)| (*x, *a));
+        v.truncate(MENTION_FAN);
+        return Some(Job {
+            keys: Keys::Mention {
+                topic0,
+                pos,
+                addrs: v.into_iter().map(|(a, _)| a).collect(),
+            },
+            from: c + 1,
+            to,
+        });
+    }
     let use_addresses = match (min_a, min_t) {
         (None, None) => return None,
         (Some(_), None) => true,
@@ -929,15 +1341,15 @@ mod tests {
     #[test]
     fn plan_merges_groups_and_stops_at_head() {
         let a = [([1u8; 20], 100u64), ([2u8; 20], 150), ([3u8; 20], 100), ([4u8; 20], 2_000)];
-        let j = plan(&a, &[], 1_000).unwrap();
+        let j = plan(&a, &[], &[], 1_000).unwrap();
         assert_eq!((j.from, j.to), (101, 1_000));
         match j.keys {
             Keys::Addresses(k) => assert_eq!(k.len(), 3),
             _ => panic!(),
         }
-        let j = plan(&[([1u8; 20], 990)], &[], 1_000).unwrap();
+        let j = plan(&[([1u8; 20], 990)], &[], &[], 1_000).unwrap();
         assert_eq!((j.from, j.to), (991, 1_000));
-        assert!(plan(&[], &[], 5).is_none());
+        assert!(plan(&[], &[], &[], 5).is_none());
     }
 
     #[test]
@@ -963,5 +1375,182 @@ mod tests {
         assert!(!c.answers(&f(vec![], vec![Some(vec![[9u8; 32]])], 9, 100)));
         assert!(!c.answers(&f(vec![], vec![Some(vec![[9u8; 32], [8u8; 32]])], 10, 100)));
         assert!(c.answers(&f(vec![], vec![Some(vec![[9u8; 32], [8u8; 32]])], 10, 50)));
+    }
+
+    #[test]
+    fn coverage_answers_mentions() {
+        let t0 = [7u8; 32];
+        let inst = [5u8; 20];
+        let other = [6u8; 20];
+        let token = [9u8; 20];
+        let mut c = Coverage {
+            start_block: 10,
+            head: 1_000,
+            ..Default::default()
+        };
+        // Held from 100 (the rule's start, before the instance was born) to 900.
+        c.mentions.insert((t0, 2, inst), (100, 900));
+        let at = |a: [u8; 20]| hex::address_topic(&a);
+        let f = |addresses: Vec<[u8; 20]>, topics: Vec<Option<Vec<[u8; 32]>>>, from, to| Filter { addresses, topics, from, to };
+        // Transfers into the instance, any token or one token, any sender.
+        assert!(c.answers(&f(vec![], vec![Some(vec![t0]), None, Some(vec![at(inst)])], 100, 900)));
+        assert!(c.answers(&f(vec![token], vec![Some(vec![t0]), None, Some(vec![at(inst)])], 500, 900)));
+        assert!(c.answers(&f(vec![], vec![Some(vec![t0]), Some(vec![at(token)]), Some(vec![at(inst)])], 100, 900)));
+        // Before the rule's start, past the coverage, or the wrong position: not held.
+        assert!(!c.answers(&f(vec![], vec![Some(vec![t0]), None, Some(vec![at(inst)])], 99, 900)));
+        assert!(!c.answers(&f(vec![], vec![Some(vec![t0]), None, Some(vec![at(inst)])], 100, 901)));
+        assert!(!c.answers(&f(vec![], vec![Some(vec![t0]), Some(vec![at(inst)])], 100, 900)));
+        // Another address in the list, a topic that is not an address, or no topic at all.
+        assert!(!c.answers(&f(vec![], vec![Some(vec![t0]), None, Some(vec![at(inst), at(other)])], 100, 900)));
+        let mut not_addr = at(inst);
+        not_addr[0] = 1;
+        assert!(!c.answers(&f(vec![], vec![Some(vec![t0]), None, Some(vec![not_addr])], 100, 900)));
+        assert!(!c.answers(&f(vec![], vec![Some(vec![t0])], 100, 900)));
+        assert!(!c.answers(&f(vec![], vec![Some(vec![t0]), None, Some(vec![])], 100, 900)));
+        // A second topic0 the mentions do not hold.
+        assert!(!c.answers(&f(vec![], vec![Some(vec![t0, [8u8; 32]]), None, Some(vec![at(inst)])], 100, 900)));
+    }
+
+    #[test]
+    fn plan_takes_the_lowest_mention_group() {
+        let t0 = [7u8; 32];
+        let m = [
+            ((t0, 2, [1u8; 20]), 99u64),
+            ((t0, 2, [2u8; 20]), 500),
+            ((t0, 2, [3u8; 20]), 99),
+            (([8u8; 32], 1, [4u8; 20]), 99),
+        ];
+        // Addresses are further along: the mentions go first, one group at a time.
+        let j = plan(&[([9u8; 20], 700)], &[], &m, 1_000).unwrap();
+        assert_eq!((j.from, j.to), (100, 1_000));
+        match j.keys {
+            Keys::Mention { topic0, pos, addrs } => {
+                assert_eq!((topic0, pos), (t0, 2));
+                assert_eq!(addrs, vec![[1u8; 20], [3u8; 20], [2u8; 20]]);
+            }
+            _ => panic!(),
+        }
+        // A tie with addresses or signatures goes to them.
+        let j = plan(&[([9u8; 20], 99)], &[], &m, 1_000).unwrap();
+        assert!(matches!(j.keys, Keys::Addresses(_)));
+        let j = plan(&[], &[([9u8; 32], 99)], &m, 1_000).unwrap();
+        assert!(matches!(j.keys, Keys::Topics(_)));
+    }
+
+    #[test]
+    fn mention_keys_group_and_chunk() {
+        let t0 = [7u8; 32];
+        let mut e: Vec<MKey> = (0..(MENTION_FAN as u32 + 5))
+            .map(|i| {
+                let mut a = [0u8; 20];
+                a[..4].copy_from_slice(&i.to_be_bytes());
+                (t0, 2, a)
+            })
+            .collect();
+        e.push(([8u8; 32], 1, [1u8; 20]));
+        let k = mention_keys(e.into_iter());
+        let sizes: Vec<usize> = k
+            .iter()
+            .map(|k| match k {
+                Keys::Mention { addrs, .. } => addrs.len(),
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(sizes, vec![MENTION_FAN, 5, 1]);
+    }
+
+    #[test]
+    fn members_are_answered_from_their_signatures() {
+        let ev = Arc::new(vec![[1u8; 32], [2u8; 32]]);
+        let m = [5u8; 20];
+        let mut c = Coverage {
+            start_block: 10,
+            head: 1_000,
+            ..Default::default()
+        };
+        c.members.insert(m, ev);
+        c.sigs.insert([1u8; 32], 1_000);
+        c.sigs.insert([2u8; 32], 900);
+        let f = |to| Filter {
+            addresses: vec![m],
+            topics: vec![],
+            from: 0,
+            to,
+        };
+        // Held as far as every one of the class's events is collected.
+        assert!(c.answers(&f(900)));
+        assert!(!c.answers(&f(901)));
+        c.sigs.insert([2u8; 32], 1_000);
+        assert!(c.answers(&f(1_000)));
+        // Together with a watched contract, both must be held.
+        c.watch.insert([6u8; 20], (0, 500));
+        let both = Filter {
+            addresses: vec![m, [6u8; 20]],
+            topics: vec![],
+            from: 0,
+            to: 600,
+        };
+        assert!(!c.answers(&both));
+    }
+
+    #[test]
+    fn earlier_than_an_entry_needs_a_proof_per_token() {
+        let t0 = [7u8; 32];
+        let (inst, usdc, weth) = ([5u8; 20], [9u8; 20], [8u8; 20]);
+        let mut c = Coverage {
+            start_block: 10,
+            head: 1_000,
+            ..Default::default()
+        };
+        c.mentions.insert((t0, 2, inst), (500, 1_000));
+        let at = |a: [u8; 20]| hex::address_topic(&a);
+        let f = |addresses: Vec<[u8; 20]>, from| Filter {
+            addresses,
+            topics: vec![Some(vec![t0]), None, Some(vec![at(inst)])],
+            from,
+            to: 1_000,
+        };
+        // From the entry's start: held, and no proof is needed.
+        assert!(c.answers(&f(vec![], 500)));
+        assert_eq!(c.mention_entries(&f(vec![], 500)), Some(vec![((t0, 2, inst), 500)]));
+        // Earlier: not held, and with no provable rule not even pending.
+        assert!(!c.answers(&f(vec![usdc], 100)));
+        assert_eq!(c.mention_entries(&f(vec![usdc], 100)), None);
+        c.provable.insert((t0, 2));
+        // Provable but the filter names no token: nothing to prove against.
+        assert_eq!(c.mention_entries(&f(vec![], 100)), None);
+        assert!(c.mention_entries(&f(vec![usdc], 100)).is_some());
+        assert!(!c.answers(&f(vec![usdc], 100)));
+        c.proofs.insert(((t0, 2, inst), usdc));
+        assert!(c.answers(&f(vec![usdc], 100)));
+        // Every token named needs its own proof.
+        assert!(!c.answers(&f(vec![usdc, weth], 100)));
+        // An entry still being backfilled is not pending for the lane.
+        c.head = 10_000;
+        c.mentions.insert((t0, 2, inst), (500, 10_000 - NEAR - 1));
+        let far = Filter { to: 10_000, ..f(vec![], 500) };
+        assert_eq!(c.mention_entries(&far), None);
+        c.mentions.insert((t0, 2, inst), (500, 10_000 - NEAR));
+        assert!(c.mention_entries(&far).is_some());
+        assert!(!c.answers(&far));
+        // Ended at 9_000 and kept that far: answered up to it, and past it not even pending.
+        c.ended.insert((t0, 2, inst), 9_000);
+        c.mentions.insert((t0, 2, inst), (500, 9_000));
+        assert!(c.answers(&Filter { to: 9_000, ..f(vec![], 500) }));
+        assert_eq!(c.mention_entries(&far), None);
+        assert!(!c.answers(&far));
+    }
+
+    #[test]
+    fn mention_starts_a_lookback_before_birth_never_before_since() {
+        let mut m = crate::config::parse_rules(crate::config::BUILTIN_RULES).unwrap()[&8453].mentions[0].clone();
+        m.since = Some(1_000);
+        m.lookback = Some(100);
+        assert_eq!(mention_from(&m, 5_000, 10), 4_900);
+        assert_eq!(mention_from(&m, 1_050, 10), 1_000);
+        m.lookback = None;
+        assert_eq!(mention_from(&m, 5_000, 10), 1_000);
+        m.since = None;
+        assert_eq!(mention_from(&m, 5_000, 10), 10);
     }
 }

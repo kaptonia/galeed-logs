@@ -279,6 +279,8 @@ struct RulesFile {
     events: Vec<EventRule>,
     #[serde(rename = "class", default)]
     classes: Vec<ClassRule>,
+    #[serde(rename = "mention", default)]
+    mentions: Vec<MentionRule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -305,6 +307,27 @@ struct ClassRule {
     #[serde(default)]
     code_hashes: Vec<String>,
     birth: String,
+    /// Every event the class's code can emit. When given, these are collected by signature
+    /// and a member's logs are answered from them: the follower carries no member addresses.
+    #[serde(default)]
+    events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MentionRule {
+    name: String,
+    signature: String,
+    topic: u8,
+    class: String,
+    #[serde(default)]
+    since: BTreeMap<String, u64>,
+    #[serde(default)]
+    lookback: BTreeMap<String, u64>,
+    #[serde(default)]
+    prove: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +355,31 @@ pub struct Class {
     pub via: Vec<[u8; 32]>,
     pub code_hashes: Vec<[u8; 32]>,
     pub birth: Birth,
+    /// The topic0 of every event a member can emit; empty when members are followed by address.
+    pub events: Vec<[u8; 32]>,
+}
+
+/// Logs of `topic0` whose topic at `pos` names a contract of `class`, whoever emits them,
+/// kept for each such contract from `since` (default: the chain's start block).
+#[derive(Debug, Clone)]
+pub struct Mention {
+    pub name: String,
+    pub signature: String,
+    pub topic0: [u8; 32],
+    pub pos: u8,
+    pub class: String,
+    /// Resolved for the chain by `rules_for`.
+    pub since: Option<u64>,
+    /// Blocks before a contract's birth its mentions are collected from; None: from `since`.
+    pub lookback: Option<u64>,
+    /// Earlier than that, a filter naming the token is answered once the contract is shown to
+    /// have had no code and a zero `balanceOf` of that token at the block before.
+    pub prove_balance: bool,
+    /// An event the mentioned contract emits that ends its mentions: they are kept up to and
+    /// including the block of the first one, and no further.
+    pub until: Option<[u8; 32]>,
+    since_by_chain: BTreeMap<u64, u64>,
+    lookback_by_chain: BTreeMap<u64, u64>,
 }
 
 /// Rules resolved for one chain.
@@ -340,6 +388,7 @@ pub struct ChainRules {
     pub contracts: Vec<Contract>,
     pub events: Vec<Event>,
     pub classes: Vec<Class>,
+    pub mentions: Vec<Mention>,
     /// First block of event-signature collection: the earliest deploy block on this chain.
     pub start_block: Option<u64>,
 }
@@ -378,8 +427,17 @@ pub fn parse_rules(text: &str) -> Result<BTreeMap<u64, ChainRules>> {
         }
         let via: Vec<[u8; 32]> = c.via.iter().map(|s| hex::topic0_of(s)).collect();
         for v in &via {
-            if !events.iter().any(|e| &e.topic0 == v) {
-                bail!("class {} names an event that is not in [[event]]", c.name);
+            if !events.iter().any(|e| &e.topic0 == v) && !c.events.iter().any(|e| &hex::topic0_of(e) == v) {
+                bail!("class {} names an event that is not in [[event]] or its own events", c.name);
+            }
+        }
+        let mut class_events = Vec::new();
+        for e in &c.events {
+            class_events.push(hex::topic0_of(e));
+        }
+        for v in &via {
+            if !c.events.is_empty() && !class_events.contains(v) {
+                bail!("class {}: its events must include the events it is found by", c.name);
             }
         }
         let birth = match c.birth.as_str() {
@@ -392,6 +450,66 @@ pub fn parse_rules(text: &str) -> Result<BTreeMap<u64, ChainRules>> {
             via,
             code_hashes: hashes,
             birth,
+            events: class_events,
+        });
+    }
+    // A class's events are collected by signature.
+    let mut events = events;
+    for c in &f.classes {
+        for e in &c.events {
+            let t = hex::topic0_of(e);
+            if !events.iter().any(|x| x.topic0 == t) {
+                events.push(Event {
+                    signature: e.clone(),
+                    topic0: t,
+                });
+            }
+        }
+    }
+    let mut mentions = Vec::new();
+    for m in &f.mentions {
+        if !(1..=3).contains(&m.topic) {
+            bail!("mention {}: topic must be 1, 2 or 3", m.name);
+        }
+        if !classes.iter().any(|k| k.name == m.class) {
+            bail!("mention {} names class {}, which is not in [[class]]", m.name, m.class);
+        }
+        let by_chain = |map: &BTreeMap<String, u64>| -> Result<BTreeMap<u64, u64>> {
+            let mut out = BTreeMap::new();
+            for (chain, v) in map {
+                let chain: u64 = chain.parse().with_context(|| format!("bad chain id in mention {}", m.name))?;
+                out.insert(chain, *v);
+            }
+            Ok(out)
+        };
+        let since_by_chain = by_chain(&m.since)?;
+        let lookback_by_chain = by_chain(&m.lookback)?;
+        let prove_balance = match m.prove.as_deref() {
+            None => false,
+            Some("erc20-balance") => true,
+            Some(other) => bail!("mention {}: prove must be erc20-balance, not {other}", m.name),
+        };
+        if let Some(u) = &m.until {
+            let k = classes.iter().find(|k| k.name == m.class).unwrap();
+            if !k.events.contains(&hex::topic0_of(u)) {
+                bail!("mention {}: until must be one of class {}'s events", m.name, m.class);
+            }
+        }
+        if prove_balance && m.signature != "Transfer(address,address,uint256)" {
+            bail!("mention {}: erc20-balance proves only Transfer(address,address,uint256)", m.name);
+        }
+        mentions.push(Mention {
+            name: m.name.clone(),
+            signature: m.signature.clone(),
+            topic0: hex::topic0_of(&m.signature),
+            pos: m.topic,
+            class: m.class.clone(),
+            since: None,
+            lookback: None,
+            prove_balance,
+            until: m.until.as_deref().map(hex::topic0_of),
+            since_by_chain,
+            lookback_by_chain,
         });
     }
     let mut out = BTreeMap::new();
@@ -403,6 +521,7 @@ pub fn parse_rules(text: &str) -> Result<BTreeMap<u64, ChainRules>> {
                 contracts,
                 events: events.clone(),
                 classes: classes.clone(),
+                mentions: mentions.clone(),
                 start_block: start,
             },
         );
@@ -413,6 +532,7 @@ pub fn parse_rules(text: &str) -> Result<BTreeMap<u64, ChainRules>> {
         contracts: Vec::new(),
         events: events.clone(),
         classes: classes.clone(),
+        mentions: mentions.clone(),
         start_block: None,
     });
     Ok(out)
@@ -422,6 +542,10 @@ pub fn rules_for(all: &BTreeMap<u64, ChainRules>, chain: &ChainConfig) -> Result
     let mut r = all.get(&chain.id).cloned().unwrap_or_else(|| all.get(&0).cloned().unwrap_or_default());
     if let Some(s) = chain.start_block {
         r.start_block = Some(s);
+    }
+    for m in &mut r.mentions {
+        m.since = m.since_by_chain.get(&chain.id).copied();
+        m.lookback = m.lookback_by_chain.get(&chain.id).copied();
     }
     if r.start_block.is_none() && !r.events.is_empty() {
         bail!("chain {}: no fixed contract in the rules, set start_block in its [[chain]]", chain.id);
@@ -450,5 +574,76 @@ mod tests {
             hex::encode(&inst.code_hashes[1]),
             "0xabf13145f75f09139e0ff2b1ad9f379869ca80fa93451e22ea6dde467938ed47"
         );
+    }
+
+    fn chain_cfg(id: u64) -> ChainConfig {
+        ChainConfig {
+            id,
+            upstreams: vec![UpstreamConfig::Url("http://x".into())],
+            archive: vec![],
+            forward: vec![],
+            poll_ms: None,
+            start_block: Some(5),
+            names: vec![],
+        }
+    }
+
+    #[test]
+    fn mentions_resolve_their_start_per_chain() {
+        let all = parse_rules(BUILTIN_RULES).unwrap();
+        let m = |id| rules_for(&all, &chain_cfg(id)).unwrap().mentions;
+        let base = m(8453);
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].pos, 2);
+        assert_eq!(base[0].class, "eravon-instance");
+        assert_eq!(
+            hex::encode(&base[0].topic0),
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+        );
+        assert_eq!(base[0].since, Some(70877371));
+        assert_eq!(m(11155111)[0].since, Some(11998635));
+        assert_eq!(base[0].lookback, Some(432000));
+        assert_eq!(base[0].until, Some(hex::topic0_of("Closed(uint8,uint256,uint256,uint256,uint256)")));
+        assert!(base[0].prove_balance);
+        // The instance class is collected by signature: all its events are in [[event]].
+        let r = &all[&8453];
+        let inst = r.classes.iter().find(|c| c.name == "eravon-instance").unwrap();
+        assert_eq!(inst.events.len(), 23);
+        assert!(inst.events.iter().all(|t| r.events.iter().any(|e| e.topic0 == *t)));
+        assert!(r.classes.iter().find(|c| c.name == "company").unwrap().events.is_empty());
+        // A chain the rules do not name: no start of its own, the chain's start block applies.
+        assert_eq!(m(42161)[0].since, None);
+        let five = [
+            "ETHDepositInitiated",
+            "ERC20DepositInitiated",
+            "DepositForBurn",
+            "MessagePassed",
+            "WithdrawalInitiated",
+        ];
+        let ev = &all[&1].events;
+        assert!(five.iter().all(|n| ev.iter().any(|e| e.signature.starts_with(&format!("{n}(")))));
+    }
+
+    #[test]
+    fn mention_rules_are_checked() {
+        let class =
+            "[[event]]\nsignature = \"Opened(bytes32)\"\n[[class]]\nname = \"k\"\nvia = [\"Opened(bytes32)\"]\ncode_hashes = []\nbirth = \"first-log\"\n";
+        let ok = format!("{class}[[mention]]\nname = \"m\"\nsignature = \"Transfer(address,address,uint256)\"\ntopic = 2\nclass = \"k\"\n");
+        assert!(parse_rules(&ok).is_ok());
+        assert!(parse_rules(&ok.replace("topic = 2", "topic = 0")).is_err());
+        assert!(parse_rules(&ok.replace("topic = 2", "topic = 4")).is_err());
+        assert!(parse_rules(&ok.replace("class = \"k\"", "class = \"nope\"")).is_err());
+        assert!(parse_rules(&format!("{ok}prove = \"erc20-balance\"\n")).is_ok());
+        assert!(parse_rules(&format!("{ok}prove = \"magic\"\n")).is_err());
+        let not_transfer = ok.replace("Transfer(address,address,uint256)", "Sent(address,address,uint256)");
+        assert!(parse_rules(&format!("{not_transfer}prove = \"erc20-balance\"\n")).is_err());
+        // `until` must be an event of the class: here the class follows by address, no events.
+        assert!(parse_rules(&format!("{ok}until = \"Opened(bytes32)\"\n")).is_err());
+        let with_events = ok.replace("birth = \"first-log\"", "birth = \"first-log\"\nevents = [\"Opened(bytes32)\", \"Closed()\"]");
+        assert!(parse_rules(&format!("{with_events}until = \"Closed()\"\n")).is_ok());
+        assert!(parse_rules(&format!("{with_events}until = \"Other()\"\n")).is_err());
+        // A class's own events must include the events it is found by.
+        let bad = class.replace("birth = \"first-log\"", "birth = \"first-log\"\nevents = [\"Other()\"]");
+        assert!(parse_rules(&bad).is_err());
     }
 }

@@ -81,7 +81,24 @@ async fn real_main() -> Result<()> {
                     println!("  event    {} {}", hex::encode(&e.topic0), e.signature);
                 }
                 for k in &r.classes {
-                    println!("  class    {} ({} code hashes)", k.name, k.code_hashes.len());
+                    let by = if k.events.is_empty() {
+                        "followed by address".to_string()
+                    } else {
+                        format!("{} events by signature", k.events.len())
+                    };
+                    println!("  class    {} ({} code hashes, {by})", k.name, k.code_hashes.len());
+                }
+                for m in &r.mentions {
+                    println!(
+                        "  mention  {} {} topic {} names a {} contract, from {}{}{}",
+                        m.name,
+                        m.signature,
+                        m.pos,
+                        m.class,
+                        m.lookback.map(|l| format!("{l} blocks before its birth, not before ")).unwrap_or_default(),
+                        m.since.or(r.start_block).map(|b| b.to_string()).unwrap_or_else(|| "-".into()),
+                        if m.prove_balance { ", earlier shown empty by the token balance" } else { "" }
+                    );
                 }
             }
             Ok(())
@@ -97,11 +114,12 @@ async fn check(cfg: &Config, rules: &BTreeMap<u64, config::ChainRules>) -> Resul
     for ch in &cfg.chains {
         let r = config::rules_for(rules, ch)?;
         println!(
-            "chain {}: {} contracts, {} events, {} classes, start block {}",
+            "chain {}: {} contracts, {} events, {} classes, {} mentions, start block {}",
             ch.id,
             r.contracts.len(),
             r.events.len(),
             r.classes.len(),
+            r.mentions.len(),
             r.start_block.unwrap_or(0)
         );
         for (role, list) in [("upstream", &ch.upstreams), ("archive", &ch.archive), ("forward", &ch.forward)] {

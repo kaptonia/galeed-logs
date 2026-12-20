@@ -14,6 +14,13 @@ pub fn topic0_of(signature: &str) -> [u8; 32] {
     keccak(signature.as_bytes())
 }
 
+/// An address as an indexed event topic: twelve zero bytes, then the address.
+pub fn address_topic(a: &[u8; 20]) -> [u8; 32] {
+    let mut t = [0u8; 32];
+    t[12..].copy_from_slice(a);
+    t
+}
+
 const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 pub fn encode(bytes: &[u8]) -> String {
