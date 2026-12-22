@@ -533,6 +533,51 @@ pub fn known_emitters(c: &Connection, chain: u64, addrs: &[[u8; 20]]) -> Result<
     addrs.iter().map(|a| Ok(st.exists(params![chain as i64, &a[..]])?)).collect()
 }
 
+/// A contract, the block of the log that named it, and that log's topic0.
+pub type Named = ([u8; 20], u64, [u8; 32]);
+
+/// Contracts that emitted one of `via` and whose code was never read, each with the first
+/// such log's block and topic0, the earliest first.
+pub fn unread_emitters(c: &Connection, chain: u64, via: &[[u8; 32]]) -> Result<Vec<Named>> {
+    let mut first: std::collections::HashMap<[u8; 20], (u64, [u8; 32])> = Default::default();
+    let mut st = c.prepare_cached(
+        "SELECT address, min(block_num) FROM log INDEXED BY log_s0 WHERE chain_id = ?1 AND topic0 = ?2
+           AND NOT EXISTS (SELECT 1 FROM emitter WHERE emitter.chain_id = ?1 AND emitter.address = log.address)
+           AND NOT EXISTS (SELECT 1 FROM watch WHERE watch.chain_id = ?1 AND watch.address = log.address)
+         GROUP BY address",
+    )?;
+    for t in via {
+        let rows = st.query_map(params![chain as i64, &t[..]], |r| Ok((arr::<20>(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
+        for r in rows {
+            let (a, b) = r?;
+            let e = first.entry(a).or_insert((b, *t));
+            if b < e.0 {
+                *e = (b, *t);
+            }
+        }
+    }
+    let mut v: Vec<_> = first.into_iter().map(|(a, (b, t))| (a, b, t)).collect();
+    v.sort_by_key(|(a, b, _)| (*b, *a));
+    Ok(v)
+}
+
+/// Start a mention entry earlier, to be read again from there. False when it already starts
+/// that early.
+pub fn lower_mention(c: &Connection, chain: u64, topic0: &[u8; 32], pos: u8, address: &[u8; 20], from_block: u64) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE mention SET from_block = ?1, covered_to = ?2
+         WHERE chain_id = ?3 AND topic0 = ?4 AND pos = ?5 AND address = ?6 AND from_block > ?1",
+        params![
+            from_block as i64,
+            from_block.saturating_sub(1) as i64,
+            chain as i64,
+            &topic0[..],
+            pos as i64,
+            &address[..]
+        ],
+    )? > 0)
+}
+
 pub fn add_emitter(c: &Connection, chain: u64, address: &[u8; 20], code_hash: &[u8; 32], first_block: u64) -> Result<()> {
     c.execute(
         "INSERT OR IGNORE INTO emitter (chain_id, address, code_hash, first_block) VALUES (?,?,?,?)",

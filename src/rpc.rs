@@ -106,6 +106,13 @@ fn err_json(id: &Value, code: i64, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
 }
 
+fn refusal_json(id: &Value, e: &RpcErr) -> String {
+    match &e.data {
+        None => err_json(id, e.code, &e.message),
+        Some(d) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": e.code, "message": e.message, "data": d}}).to_string(),
+    }
+}
+
 fn ok_raw(id: &Value, result: &str) -> String {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", id, result)
 }
@@ -124,13 +131,23 @@ async fn one(app: &Arc<App>, chain: &Arc<Chain>, item: &Value) -> String {
         }
         "eth_getLogs" => match get_logs(app, chain, &params).await {
             Ok(body) => ok_raw(&id, &body),
-            Err((code, msg)) => err_json(&id, code, &msg),
+            Err(e) => refusal_json(&id, &e),
         },
         _ => err_json(&id, -32601, "galeed-logs answers eth_getLogs, eth_blockNumber and eth_chainId only"),
     }
 }
 
-type RpcErr = (i64, String);
+struct RpcErr {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl From<(i64, String)> for RpcErr {
+    fn from((code, message): (i64, String)) -> RpcErr {
+        RpcErr { code, message, data: None }
+    }
+}
 
 async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<String, RpcErr> {
     let req = Request::parse(params).map_err(|e| (-32602, e))?;
@@ -155,7 +172,7 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
     let from = resolve(req.from);
     let to = resolve(req.to);
     if from > to {
-        return Err((-32602, "invalid block range params".into()));
+        return Err((-32602, "invalid block range params".to_string()).into());
     }
     let mut f = Filter {
         addresses: req.addresses.clone(),
@@ -165,7 +182,7 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
     };
 
     // Would the index answer this filter once the head reaches `to`?
-    let indexed_at_head = {
+    let at_head = |f: &Filter| {
         let c = chain.cov.read().unwrap();
         let probe = Filter {
             to: c.head,
@@ -174,6 +191,12 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
         };
         c.answers(&probe) || c.mention_entries(&probe).is_some()
     };
+    let mut indexed_at_head = at_head(&f);
+    if !indexed_at_head {
+        // It may name a contract of a class that has not emitted anything yet.
+        chain.recognize(&f).await;
+        indexed_at_head = at_head(&f);
+    }
     if to > head && indexed_at_head {
         let deadline = Instant::now() + TAIL_WAIT;
         loop {
@@ -183,7 +206,7 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
                 break;
             }
             if Instant::now() >= deadline {
-                return Err((-32000, "header not found".into()));
+                return Err((-32000, "header not found".to_string()).into());
             }
         }
     }
@@ -227,16 +250,19 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
                 s.push(']');
                 Ok(s)
             }
-            QueryOut::TooMany => Err((-32005, format!("query returns more than {} logs, narrow the range", db::ROW_CAP))),
+            QueryOut::TooMany => Err((-32005, format!("query returns more than {} logs, narrow the range", db::ROW_CAP)).into()),
         };
     }
     // Outside the index: forward to the chain's upstreams.
     if f.to - f.from + 1 > FORWARD_SPAN {
         app.forward_refused.fetch_add(1, Ordering::Relaxed);
-        return Err((
-            -32005,
-            format!("logs outside the galeed-logs index are served at most {FORWARD_SPAN} blocks per request"),
-        ));
+        // Name the addresses at fault: without them the rest of the filter can be answered.
+        let missing: Vec<String> = chain.cov.read().unwrap().not_held(&f).iter().map(|a| hex::encode(a)).collect();
+        return Err(RpcErr {
+            code: -32005,
+            message: format!("logs outside the galeed-logs index are served at most {FORWARD_SPAN} blocks per request"),
+            data: (!missing.is_empty()).then(|| json!({"addresses": missing})),
+        });
     }
     f.addresses.sort();
     let logs = forward_range(app, chain, params, f.from, f.to).await?;
@@ -251,7 +277,7 @@ async fn forward_one(app: &Arc<App>, chain: &Arc<Chain>, filter: Value) -> Resul
         async move { client.raw_logs(&u, filter).await }
     })
     .await
-    .map_err(|e| (-32000, format!("upstream: {e}")))
+    .map_err(|e| (-32000, format!("upstream: {e}")).into())
 }
 
 /// Forward a filter over `[from, to]`, cut to the upstream width, results concatenated.
@@ -268,7 +294,7 @@ async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from:
             loop {
                 calls += 1;
                 if calls > 80 {
-                    return Err((-32005, "too many upstream calls for this range, narrow it".into()));
+                    return Err((-32005, "too many upstream calls for this range, narrow it".to_string()).into());
                 }
                 let end = to.min(at + u.width() - 1);
                 let mut filter = base.clone();
@@ -280,7 +306,7 @@ async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from:
                     Ok(mut logs) => {
                         out.append(&mut logs);
                         if out.len() > db::ROW_CAP {
-                            return Err((-32005, format!("query returns more than {} logs, narrow the range", db::ROW_CAP)));
+                            return Err((-32005, format!("query returns more than {} logs, narrow the range", db::ROW_CAP)).into());
                         }
                         chain.forward.settle_on(i);
                         at = end + 1;
@@ -297,7 +323,7 @@ async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from:
             }
         }
         if !done {
-            return Err((-32000, format!("upstream: {}", errors.join("; "))));
+            return Err((-32000, format!("upstream: {}", errors.join("; "))).into());
         }
     }
     Ok(out)
@@ -437,5 +463,24 @@ async fn admin_explain(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Res
     match plan {
         Ok(p) => json_response(StatusCode::OK, json!({"plan": p}).to_string()),
         Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_carries_its_data_only_when_it_has_some() {
+        let mut e = RpcErr::from((-32005, "too wide".to_string()));
+        assert_eq!(
+            refusal_json(&json!(7), &e),
+            r#"{"error":{"code":-32005,"message":"too wide"},"id":7,"jsonrpc":"2.0"}"#
+        );
+        e.data = Some(json!({"addresses": ["0x01"]}));
+        assert_eq!(
+            refusal_json(&json!(7), &e),
+            r#"{"error":{"code":-32005,"data":{"addresses":["0x01"]},"message":"too wide"},"id":7,"jsonrpc":"2.0"}"#
+        );
     }
 }

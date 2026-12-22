@@ -228,6 +228,14 @@ impl Client {
             .ok_or_else(|| UpErr::Failed(format!("{} answered eth_getCode malformed", u.host)))
     }
 
+    /// The code at the newest block, within the short deadline.
+    pub async fn code_quick(&self, u: &Upstream, address: &[u8; 20]) -> Result<Vec<u8>, UpErr> {
+        let v = self.call_within(u, "eth_getCode", json!([hex::encode(address), "latest"]), QUICK).await?;
+        v.as_str()
+            .and_then(hex::decode)
+            .ok_or_else(|| UpErr::Failed(format!("{} answered eth_getCode malformed", u.host)))
+    }
+
     pub async fn block_number(&self, u: &Upstream) -> Result<u64, UpErr> {
         let v = self.call_within(u, "eth_blockNumber", json!([]), QUICK).await?;
         v.as_str()

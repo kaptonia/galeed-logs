@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::alarm::Alarms;
-use crate::config::{Birth, ChainConfig, ChainRules, Mention};
+use crate::config::{Birth, ChainConfig, ChainRules, Class, Mention};
 use crate::db::{self, ChainRow, Store};
 use crate::hex;
 use crate::log::{Filter, Log};
@@ -33,6 +33,23 @@ const RECONCILE_RETRY: Duration = Duration::from_secs(600);
 /// Refusals in a row by a standby upstream that end a pass. Its free quota has a small
 /// per-second share, and a moment later it answers again.
 const STANDBY_REFUSALS: u32 = 3;
+/// Contracts whose code is read under one hold of the follower, and the wait before asking
+/// again for the ones no upstream answered.
+const ADOPT_BATCH: usize = 10;
+const ADOPT_RETRY: Duration = Duration::from_secs(300);
+
+/// Code read for the sake of a query naming an address the index does not know: the most
+/// addresses per query, the reads at once, the reads a minute on one chain, and the time a
+/// query gives it. Anyone may ask about any address, and the upstreams are shared with the
+/// follower.
+const ASK_FAN: usize = 64;
+const ASK_AT_ONCE: usize = 8;
+const ASK_A_MINUTE: u32 = 600;
+const ASK_WAIT: Duration = Duration::from_secs(5);
+/// How long an address without code is not read again: it may be deployed any moment.
+const NO_CODE_FOR: Duration = Duration::from_secs(2);
+/// Addresses remembered as nothing of ours.
+const STRANGERS: usize = 100_000;
 /// No span compared for this long raises an alarm.
 const UNCHECKED_ALARM: Duration = Duration::from_secs(24 * 3600);
 
@@ -145,6 +162,25 @@ impl Coverage {
         })
     }
 
+    /// The addresses in this filter that the index does not collect. Where the filter gives
+    /// addresses at a mentioned position, those are the ones that count; otherwise the emitters.
+    pub fn not_held(&self, f: &Filter) -> Vec<[u8; 20]> {
+        if let Some(Some(t0s)) = f.topics.first() {
+            for pos in 1..=3u8 {
+                let Some(Some(list)) = f.topics.get(pos as usize) else { continue };
+                if !t0s.is_empty() && t0s.iter().all(|t0| self.provable.contains(&(*t0, pos))) {
+                    return list
+                        .iter()
+                        .filter_map(topic_address)
+                        .filter(|a| !t0s.iter().all(|t0| self.mentions.contains_key(&(*t0, pos, *a))))
+                        .collect();
+                }
+            }
+        }
+        let to = f.to.min(self.head);
+        f.addresses.iter().filter(|a| !self.address_held(a, to)).copied().collect()
+    }
+
     /// The filter names tokens, and for each a proof says none reached the entry's address
     /// before the entry's start.
     fn proven(&self, k: &MKey, f: &Filter) -> bool {
@@ -170,8 +206,10 @@ impl Coverage {
                 for t in list {
                     let k = (*t0, pos, topic_address(t)?);
                     let (from, cov) = self.mentions.get(&k)?;
-                    // Ended short of the filter, or still far behind: not for the lane.
-                    if self.ended.contains_key(&k) && *cov < f.to || cov + NEAR < self.head {
+                    // Short of the filter with no more to come, or still far behind: not for
+                    // the lane. An ended entry covered to the filter's end stays readable
+                    // however long ago it ended.
+                    if *cov < f.to && (self.ended.contains_key(&k) || cov + NEAR < self.head) {
                         return None;
                     }
                     if f.from < *from && (f.addresses.is_empty() || !self.provable.contains(&(k.0, k.1))) {
@@ -219,9 +257,45 @@ pub struct Chain {
     client: Client,
     alarms: Arc<Alarms>,
     stop: AtomicBool,
+    /// Stored logs may name contracts whose code was never read; see `adopt`.
+    unread: AtomicBool,
+    asked: Mutex<Asked>,
     final_checked: AtomicU64,
     /// The last block compared with another upstream.
     pub checked: AtomicU64,
+}
+
+/// What reading code for queries has learned; see `recognize`.
+#[derive(Default)]
+struct Asked {
+    /// Addresses whose code is not of a class: until when (None: for good).
+    strangers: HashMap<[u8; 20], Option<Instant>>,
+    /// The current minute and the reads made in it.
+    minute: Option<(Instant, u32)>,
+}
+
+impl Asked {
+    fn is_stranger(&self, a: &[u8; 20], now: Instant) -> bool {
+        self.strangers.get(a).is_some_and(|until| until.map_or(true, |t| now < t))
+    }
+
+    fn remember(&mut self, a: [u8; 20], until: Option<Instant>) {
+        if self.strangers.len() >= STRANGERS {
+            self.strangers.clear();
+        }
+        self.strangers.insert(a, until);
+    }
+
+    /// Up to `want` reads, as many as this minute still allows.
+    fn allow(&mut self, want: usize, now: Instant) -> usize {
+        let (start, used) = match self.minute {
+            Some((s, u)) if now.duration_since(s) < Duration::from_secs(60) => (s, u),
+            _ => (now, 0),
+        };
+        let n = want.min(ASK_A_MINUTE.saturating_sub(used) as usize);
+        self.minute = Some((start, used + n as u32));
+        n
+    }
 }
 
 fn set_of(list: &[crate::config::UpstreamConfig]) -> Result<UpstreamSet> {
@@ -280,6 +354,8 @@ impl Chain {
             client,
             alarms,
             stop: AtomicBool::new(false),
+            unread: AtomicBool::new(true),
+            asked: Mutex::new(Asked::default()),
             final_checked: AtomicU64::new(0),
             checked: AtomicU64::new(0),
         });
@@ -356,6 +432,7 @@ impl Chain {
                 Ok(n)
             })
             .await?;
+        self.unread.store(true, Ordering::Relaxed);
         if added > 0 {
             tracing::info!(chain = id, added, "rules added, backfilling");
             self.wake_backfill.notify_one();
@@ -711,7 +788,14 @@ impl Chain {
     // ------------------------------------------------------------ backfill
 
     pub async fn backfill(self: Arc<Self>) {
+        let mut adopt_at = Instant::now();
         while !self.stopped() {
+            if self.unread.load(Ordering::Relaxed) && Instant::now() >= adopt_at {
+                adopt_at = Instant::now() + ADOPT_RETRY;
+                if let Err(e) = self.adopt().await {
+                    tracing::warn!(chain = self.id, "adopt: {e}");
+                }
+            }
             match self.backfill_step().await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -880,24 +964,116 @@ impl Chain {
             let r = self.rules.read().unwrap();
             (r.classes.clone(), r.mentions.clone())
         };
-        let start = self.cov.read().unwrap().start_block;
         if classes.is_empty() {
             return;
         }
         let mut cand: BTreeMap<[u8; 20], (u64, [u8; 32])> = BTreeMap::new();
+        // Mentions of a member first met by a later log, as the follower does while history
+        // is still being read: they start from its first log after all.
+        let mut lower: Vec<(MKey, u64)> = Vec::new();
         {
             let c = self.cov.read().unwrap();
             for l in logs {
                 let Some(t0) = l.topics.first() else { continue };
-                if c.watch.contains_key(&l.address) || c.members.contains_key(&l.address) || !classes.iter().any(|k| k.via.contains(t0)) {
+                let Some(class) = classes.iter().find(|k| k.via.contains(t0)) else { continue };
+                if c.watch.contains_key(&l.address) || c.members.contains_key(&l.address) {
+                    for m in mentions.iter().filter(|m| m.class == class.name) {
+                        let k = (m.topic0, m.pos, l.address);
+                        let from = mention_from(m, l.block_num, c.start_block);
+                        if c.mentions.get(&k).is_some_and(|(f, _)| *f > from) {
+                            lower.push((k, from));
+                        }
+                    }
                     continue;
                 }
                 cand.entry(l.address).or_insert((l.block_num, *t0));
             }
         }
-        if cand.is_empty() {
+        if !lower.is_empty() {
+            self.lower_mentions(lower).await;
+        }
+        if !cand.is_empty() {
+            self.promote_these(cand).await;
+        }
+    }
+
+    async fn lower_mentions(self: &Arc<Self>, lower: Vec<(MKey, u64)>) {
+        let (id, l2) = (self.id, lower.clone());
+        let res = self
+            .store
+            .write(move |c| {
+                for ((t0, pos, a), from) in &l2 {
+                    db::lower_mention(c, id, t0, *pos, a, *from)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(chain = id, "mentions: {e}");
             return;
         }
+        let mut c = self.cov.write().unwrap();
+        for (k, from) in lower {
+            if let Some(v) = c.mentions.get_mut(&k) {
+                if v.0 > from {
+                    *v = (from, from.saturating_sub(1));
+                }
+            }
+        }
+        drop(c);
+        self.wake_backfill.notify_one();
+    }
+
+    /// Read the code of every contract the stored logs name under a class's `via` events and
+    /// whose code was never read: a rule may have gained an event since the logs came in, or
+    /// no upstream answered at the time.
+    async fn adopt(self: &Arc<Self>) -> Result<(), String> {
+        let id = self.id;
+        let via: Vec<[u8; 32]> = self.rules.read().unwrap().classes.iter().flat_map(|k| k.via.clone()).collect();
+        self.unread.store(false, Ordering::Relaxed);
+        let found = match self.store.read(move |c| db::unread_emitters(c, id, &via)).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.unread.store(true, Ordering::Relaxed);
+                return Err(e.to_string());
+            }
+        };
+        if found.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(chain = id, contracts = found.len(), "reading the code of contracts in stored logs");
+        for batch in found.chunks(ADOPT_BATCH) {
+            if self.stopped() {
+                return Ok(());
+            }
+            let _g = self.lock.lock().await;
+            let cand = batch.iter().map(|(a, b, t)| (*a, (*b, *t))).collect();
+            self.promote_these(cand).await;
+        }
+        // Those whose mentions already ended.
+        let _g = self.lock.lock().await;
+        let rules: Vec<([u8; 32], u8, [u8; 32])> = {
+            let r = self.rules.read().unwrap();
+            r.mentions.iter().filter_map(|m| m.until.map(|u| (m.topic0, m.pos, u))).collect()
+        };
+        self.store
+            .write(move |c| {
+                for (t0, pos, u) in &rules {
+                    db::end_mentions_from_log(c, id, t0, *pos, u)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        self.reload().await.map_err(|e| e.to_string())
+    }
+
+    /// Read each candidate's code and take in those of a class.
+    async fn promote_these(self: &Arc<Self>, cand: BTreeMap<[u8; 20], (u64, [u8; 32])>) {
+        let (classes, mentions) = {
+            let r = self.rules.read().unwrap();
+            (r.classes.clone(), r.mentions.clone())
+        };
         let id = self.id;
         let addrs: Vec<[u8; 20]> = cand.keys().copied().collect();
         let a2 = addrs.clone();
@@ -924,6 +1100,7 @@ impl Chain {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(chain = id, "promote: code of {}: {e}", hex::encode(&addr));
+                    self.unread.store(true, Ordering::Relaxed);
                     continue;
                 }
             };
@@ -934,58 +1111,14 @@ impl Chain {
                     Ok(b) => Some(b),
                     Err(e) => {
                         tracing::warn!(chain = id, "promote: birth of {}: {e}", hex::encode(&addr));
+                        self.unread.store(true, Ordering::Relaxed);
                         continue;
                     }
                 },
                 Some(_) => Some(seen),
                 None => None,
             };
-            let label = class.as_ref().map(|k| k.name.clone()).unwrap_or_default();
-            // Mentions of this contract, kept from each rule's own start (it may receive
-            // before it is born, at an address known in advance).
-            let mine: Vec<(MKey, u64, String)> = match birth {
-                Some(b) => mentions
-                    .iter()
-                    .filter(|m| m.class == label)
-                    .map(|m| ((m.topic0, m.pos, addr), mention_from(m, b, start), m.name.clone()))
-                    .collect(),
-                None => Vec::new(),
-            };
-            // A class collected by signature makes its contracts members, not watched contracts.
-            let member_events = class.as_ref().filter(|k| !k.events.is_empty()).map(|k| Arc::new(k.events.clone()));
-            let origin = if member_events.is_some() { "member" } else { "code" };
-            let mine2 = mine.clone();
-            let res = self
-                .store
-                .write(move |c| {
-                    db::add_emitter(c, id, &addr, &hash, seen)?;
-                    if let Some(b) = birth {
-                        db::add_watch(c, id, &addr, b, origin, &label)?;
-                        for ((t0, pos, a), from, name) in &mine2 {
-                            db::add_mention(c, id, t0, *pos, a, *from, name)?;
-                        }
-                        db::audit(c, id, "promote", &format!("{} {label} from {b}", hex::encode(&addr)))?;
-                    }
-                    Ok(())
-                })
-                .await;
-            if let Err(e) = res {
-                tracing::warn!(chain = id, "promote: {e}");
-                continue;
-            }
-            if let Some(b) = birth {
-                let mut c = self.cov.write().unwrap();
-                match member_events {
-                    Some(ev) => {
-                        c.members.insert(addr, ev);
-                    }
-                    None => {
-                        c.watch.insert(addr, (b, b.saturating_sub(1)));
-                    }
-                }
-                for (k, from, _) in mine {
-                    c.mentions.entry(k).or_insert((from, from.saturating_sub(1)));
-                }
+            if self.take_in(addr, hash, seen, class.as_ref().zip(birth), &mentions).await {
                 promoted += 1;
             }
         }
@@ -993,6 +1126,159 @@ impl Chain {
             tracing::info!(chain = id, promoted, "contracts promoted by code hash");
             self.wake_backfill.notify_one();
         }
+    }
+
+    /// Record a contract whose code was read, and take it in when it is of a class. Returns
+    /// whether it was taken in.
+    async fn take_in(self: &Arc<Self>, addr: [u8; 20], hash: [u8; 32], seen: u64, of: Option<(&Class, u64)>, mentions: &[Mention]) -> bool {
+        let id = self.id;
+        let start = self.cov.read().unwrap().start_block;
+        let label = of.map(|(k, _)| k.name.clone()).unwrap_or_default();
+        // Mentions of this contract, kept from each rule's own start (it may receive
+        // before it is born, at an address known in advance).
+        let mine: Vec<(MKey, u64, String)> = match of {
+            Some((_, b)) => mentions
+                .iter()
+                .filter(|m| m.class == label)
+                .map(|m| ((m.topic0, m.pos, addr), mention_from(m, b, start), m.name.clone()))
+                .collect(),
+            None => Vec::new(),
+        };
+        // A class collected by signature makes its contracts members, not watched contracts.
+        let member_events = of.filter(|(k, _)| !k.events.is_empty()).map(|(k, _)| Arc::new(k.events.clone()));
+        let origin = if member_events.is_some() { "member" } else { "code" };
+        let birth = of.map(|(_, b)| b);
+        let mine2 = mine.clone();
+        let res = self
+            .store
+            .write(move |c| {
+                db::add_emitter(c, id, &addr, &hash, seen)?;
+                if let Some(b) = birth {
+                    db::add_watch(c, id, &addr, b, origin, &label)?;
+                    for ((t0, pos, a), from, name) in &mine2 {
+                        db::add_mention(c, id, t0, *pos, a, *from, name)?;
+                    }
+                    db::audit(c, id, "promote", &format!("{} {label} from {b}", hex::encode(&addr)))?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(chain = id, "promote: {e}");
+            return false;
+        }
+        let Some(b) = birth else { return false };
+        let mut c = self.cov.write().unwrap();
+        match member_events {
+            Some(ev) => {
+                c.members.insert(addr, ev);
+            }
+            None => {
+                c.watch.insert(addr, (b, b.saturating_sub(1)));
+            }
+        }
+        for (k, from, _) in mine {
+            c.mentions.entry(k).or_insert((from, from.saturating_sub(1)));
+        }
+        true
+    }
+
+    /// A query names addresses the index does not know. Read their code, and take in those
+    /// of a class collected by signature: every log they ever emitted is already held, so
+    /// the query can be answered at once, with nothing if they emitted nothing yet. A contract
+    /// is known this way from the block it is deployed in, before its first event.
+    pub async fn recognize(self: &Arc<Self>, f: &Filter) {
+        let _ = tokio::time::timeout(ASK_WAIT, self.recognize_these(self.unknown(f))).await;
+    }
+
+    /// The filter's uncollected addresses worth reading the code of now.
+    fn unknown(&self, f: &Filter) -> Vec<[u8; 20]> {
+        if !self.rules.read().unwrap().classes.iter().any(|k| !k.events.is_empty()) {
+            return Vec::new();
+        }
+        let mut v = {
+            let c = self.cov.read().unwrap();
+            let mut v = c.not_held(f);
+            v.retain(|a| !c.watch.contains_key(a) && !c.members.contains_key(a));
+            v
+        };
+        v.sort();
+        v.dedup();
+        let now = Instant::now();
+        let mut asked = self.asked.lock().unwrap();
+        v.retain(|a| !asked.is_stranger(a, now));
+        // A query with more than its share is refused with their names instead.
+        if v.len() > ASK_FAN {
+            return Vec::new();
+        }
+        let n = asked.allow(v.len(), now);
+        v.truncate(n);
+        v
+    }
+
+    async fn recognize_these(self: &Arc<Self>, unknown: Vec<[u8; 20]>) {
+        let mut found = Vec::new();
+        for batch in unknown.chunks(ASK_AT_ONCE) {
+            let mut reads = tokio::task::JoinSet::new();
+            for a in batch {
+                let (me, a) = (self.clone(), *a);
+                reads.spawn(async move { (a, me.code_now(&a).await) });
+            }
+            while let Some(r) = reads.join_next().await {
+                let Ok((a, Some(code))) = r else { continue };
+                let hash = hex::keccak(&code);
+                let class = {
+                    let r = self.rules.read().unwrap();
+                    r.classes.iter().find(|k| !k.events.is_empty() && k.code_hashes.contains(&hash)).cloned()
+                };
+                match class {
+                    Some(k) => found.push((a, hash, k)),
+                    None => {
+                        let until = code.is_empty().then(|| Instant::now() + NO_CODE_FOR);
+                        self.asked.lock().unwrap().remember(a, until);
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let mentions = self.rules.read().unwrap().mentions.clone();
+        let _g = self.lock.lock().await;
+        for (a, hash, class) in found {
+            let head = {
+                let c = self.cov.read().unwrap();
+                if c.members.contains_key(&a) {
+                    continue;
+                }
+                c.head
+            };
+            // Deployed at the head or before; paid shortly before that. Its first event will
+            // not move this later.
+            self.take_in(a, hash, head, Some((&class, head)), &mentions).await;
+        }
+        self.wake_backfill.notify_one();
+    }
+
+    /// The code at `a` now, from the regular upstreams, the one followed first. One that
+    /// shows none may be behind the deployment, so a second is asked. None when none answered.
+    async fn code_now(&self, a: &[u8; 20]) -> Option<Vec<u8>> {
+        let mut none = 0;
+        for i in self.main.order() {
+            let u = &self.main.list[i];
+            if u.standby {
+                break;
+            }
+            match self.client.code_quick(u, a).await {
+                Ok(c) if !c.is_empty() => return Some(c),
+                Ok(_) => none += 1,
+                Err(_) => {}
+            }
+            if none == 2 {
+                break;
+            }
+        }
+        (none > 0).then(Vec::new)
     }
 
     /// Smallest block at which `addr` has code, at or below `seen`.
@@ -1721,6 +2007,15 @@ mod tests {
         assert!(c.answers(&Filter { to: 9_000, ..f(vec![], 500) }));
         assert_eq!(c.mention_entries(&far), None);
         assert!(!c.answers(&far));
+        // Long after its end, what is kept can still be shown whole from earlier blocks.
+        c.head = 50_000;
+        c.proofs.clear();
+        let old = Filter {
+            to: 9_000,
+            ..f(vec![usdc], 100)
+        };
+        assert!(!c.answers(&old));
+        assert!(c.mention_entries(&old).is_some());
     }
 
     #[test]
@@ -1748,6 +2043,8 @@ mod tests {
         width: u64,
         /// Leaves this block's log out.
         hole: AtomicU64,
+        /// Runtime code by address; an address missing here gets an error.
+        code: Mutex<HashMap<String, String>>,
     }
 
     const ADDR: [u8; 20] = [0xaa; 20];
@@ -1790,6 +2087,10 @@ mod tests {
                     .collect();
                 ok(json!(logs))
             }
+            "eth_getCode" => match n.code.lock().unwrap().get(p.as_str().unwrap()) {
+                Some(c) => ok(json!(c)),
+                None => json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "try later"}}),
+            },
             m => panic!("{m}"),
         }
     }
@@ -1802,6 +2103,7 @@ mod tests {
             calls: AtomicU64::new(0),
             width,
             hole: AtomicU64::new(0),
+            code: Mutex::new(HashMap::new()),
         });
         let served = n.clone();
         let app = axum::Router::new().fallback(move |body: axum::Json<serde_json::Value>| {
@@ -2032,5 +2334,217 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found, 1);
+    }
+
+    fn log_of(address: [u8; 20], signature: &str, block: u64) -> Log {
+        Log::from_json(
+            &serde_json::json!({"address": hex::encode(&address), "topics": [hex::encode(&hex::topic0_of(signature))], "data": "0x",
+            "blockNumber": hex::quantity(block), "blockHash": block_hash(block), "transactionHash": block_hash(block),
+            "transactionIndex": "0x0", "logIndex": hex::quantity(address[0] as u64)}),
+        )
+        .unwrap()
+    }
+
+    /// Rules with one class found by Opened or Refunded, and inflows kept from 50 blocks
+    /// before birth to Closed.
+    fn order_rules(c: &Chain) -> [u8; 32] {
+        let transfer = hex::topic0_of("Transfer(address,address,uint256)");
+        let text = format!(
+            "[[contract]]\nname = \"k\"\naddress = \"{}\"\ndeploy = {{ 8453 = 1001 }}\n\
+             [[class]]\nname = \"order\"\nvia = [\"Opened()\", \"Refunded()\"]\ncode_hashes = [\"{}\"]\nbirth = \"first-log\"\n\
+             events = [\"Opened()\", \"Refunded()\", \"Closed()\"]\n\
+             [[mention]]\nname = \"in\"\nsignature = \"Transfer(address,address,uint256)\"\ntopic = 2\nclass = \"order\"\n\
+             lookback = {{ 8453 = 50 }}\nprove = \"erc20-balance\"\nuntil = \"Closed()\"\n",
+            hex::encode(&ADDR),
+            hex::encode(&hex::keccak(&[0x60, 0x01]))
+        );
+        let cfg = ChainConfig {
+            id: 8453,
+            upstreams: vec![],
+            archive: vec![],
+            forward: vec![],
+            poll_ms: None,
+            start_block: None,
+            names: vec![],
+        };
+        *c.rules.write().unwrap() = crate::config::rules_for(&crate::config::parse_rules(&text).unwrap(), &cfg).unwrap();
+        transfer
+    }
+
+    #[tokio::test]
+    async fn orders_already_stored_are_taken_in_once_their_event_is_in_the_rules() {
+        let (n, cfg) = node(5_000, 10_000).await;
+        let c = chain_at("adopt", 1_001, vec![cfg]).await;
+        let (refunded, closed, foreign, later) = ([1u8; 20], [2u8; 20], [3u8; 20], [4u8; 20]);
+        let stored = vec![
+            log_of(refunded, "Refunded()", 2_000),
+            log_of(closed, "Refunded()", 2_100),
+            log_of(closed, "Closed()", 2_200),
+            log_of(foreign, "Refunded()", 2_300),
+            log_of(later, "Refunded()", 2_400),
+        ];
+        c.store.write(move |x| db::insert_logs(x, 8453, &stored)).await.unwrap();
+        for a in [refunded, closed] {
+            n.code.lock().unwrap().insert(hex::encode(&a), "0x6001".into());
+        }
+        n.code.lock().unwrap().insert(hex::encode(&foreign), "0x6002".into());
+        let transfer = order_rules(&c);
+        c.sync_rules().await.unwrap();
+        c.reload().await.unwrap();
+        c.adopt().await.unwrap();
+        {
+            let cov = c.cov.read().unwrap();
+            assert!(cov.members.contains_key(&refunded) && cov.members.contains_key(&closed));
+            assert!(!cov.members.contains_key(&foreign) && !cov.members.contains_key(&later));
+            assert_eq!(cov.mentions[&(transfer, 2, refunded)], (1_950, 1_949));
+            assert_eq!(cov.ended.get(&(transfer, 2, closed)), Some(&2_200));
+            assert_eq!(cov.ended.get(&(transfer, 2, refunded)), None);
+        }
+        // The one no upstream answered for is asked again; the foreign one is not.
+        assert!(c.unread.load(Ordering::Relaxed));
+        n.code.lock().unwrap().remove(&hex::encode(&foreign));
+        n.code.lock().unwrap().insert(hex::encode(&later), "0x6001".into());
+        c.adopt().await.unwrap();
+        assert!(!c.unread.load(Ordering::Relaxed));
+        assert!(c.cov.read().unwrap().members.contains_key(&later));
+    }
+
+    #[tokio::test]
+    async fn an_order_first_met_at_its_refund_is_read_from_its_opening() {
+        let (n, cfg) = node(5_000, 10_000).await;
+        let c = chain_at("lower", 1_001, vec![cfg]).await;
+        let order = [1u8; 20];
+        n.code.lock().unwrap().insert(hex::encode(&order), "0x6001".into());
+        let transfer = order_rules(&c);
+        let k = (transfer, 2u8, order);
+        c.promote(&[log_of(order, "Refunded()", 3_000)]).await;
+        c.cov.write().unwrap().mentions.get_mut(&k).unwrap().1 = 4_000;
+        // History reaches the opening afterwards.
+        c.promote(&[log_of(order, "Opened()", 2_000)]).await;
+        assert_eq!(c.cov.read().unwrap().mentions[&k], (1_950, 1_949));
+        c.reload().await.unwrap();
+        assert_eq!(c.cov.read().unwrap().mentions[&k], (1_950, 1_949));
+        // A later event changes nothing.
+        c.cov.write().unwrap().mentions.get_mut(&k).unwrap().1 = 4_000;
+        c.promote(&[log_of(order, "Refunded()", 3_000)]).await;
+        assert_eq!(c.cov.read().unwrap().mentions[&k], (1_950, 4_000));
+    }
+
+    #[test]
+    fn a_refusal_names_the_addresses_not_collected() {
+        let (t0, member, unknown, token) = ([7u8; 32], [5u8; 20], [6u8; 20], [9u8; 20]);
+        let mut c = Coverage {
+            head: 1_000,
+            ..Default::default()
+        };
+        c.sigs.insert([1u8; 32], 1_000);
+        c.members.insert(member, Arc::new(vec![[1u8; 32]]));
+        c.provable.insert((t0, 2));
+        c.mentions.insert((t0, 2, member), (100, 900));
+        let f = |addresses: Vec<[u8; 20]>, topics: Vec<Option<Vec<[u8; 32]>>>| Filter {
+            addresses,
+            topics,
+            from: 1,
+            to: 1_500,
+        };
+        assert_eq!(c.not_held(&f(vec![member, unknown, token], vec![])), vec![unknown, token]);
+        assert_eq!(c.not_held(&f(vec![unknown], vec![])), vec![unknown]);
+        assert!(c.not_held(&f(vec![member], vec![])).is_empty());
+        // Transfers of a token into orders: the orders count, not the token.
+        let to = |v: &[[u8; 20]]| Some(v.iter().map(hex::address_topic).collect::<Vec<_>>());
+        assert_eq!(c.not_held(&f(vec![token], vec![Some(vec![t0]), None, to(&[member, unknown])])), vec![unknown]);
+        assert!(c.not_held(&f(vec![token], vec![Some(vec![t0]), None, to(&[member])])).is_empty());
+        assert!(c.not_held(&f(vec![], vec![Some(vec![t0])])).is_empty());
+    }
+
+    fn by_address(a: &[[u8; 20]], to: u64) -> Filter {
+        Filter {
+            addresses: a.to_vec(),
+            topics: vec![],
+            from: 1_500,
+            to,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_contract_is_known_from_its_code_before_its_first_event() {
+        let (n, cfg) = node(20_000, 100_000).await;
+        let c = chain_at("ask", 1_001, vec![cfg]).await;
+        let transfer = order_rules(&c);
+        c.sync_rules().await.unwrap();
+        c.reload().await.unwrap();
+        while c.backfill_step().await.unwrap() {}
+        let (order, foreign, bare) = ([1u8; 20], [3u8; 20], [4u8; 20]);
+        n.code.lock().unwrap().insert(hex::encode(&order), "0x6001".into());
+        n.code.lock().unwrap().insert(hex::encode(&foreign), "0x6002".into());
+        n.code.lock().unwrap().insert(hex::encode(&bare), "0x".into());
+        let f = by_address(&[order, foreign, bare], 20_000);
+        assert!(!c.cov.read().unwrap().answers(&f));
+        c.recognize(&f).await;
+        {
+            let cov = c.cov.read().unwrap();
+            assert!(cov.answers(&by_address(&[order], 20_000)));
+            assert_eq!(cov.not_held(&f), vec![foreign, bare]);
+            assert_eq!(cov.mentions[&(transfer, 2, order)], (19_950, 19_949));
+        }
+        // It is there after a restart as well.
+        c.reload().await.unwrap();
+        assert!(c.cov.read().unwrap().members.contains_key(&order));
+        // The foreign one is not read again, though its answer would differ now.
+        n.code.lock().unwrap().insert(hex::encode(&foreign), "0x6001".into());
+        c.recognize(&f).await;
+        assert!(!c.cov.read().unwrap().members.contains_key(&foreign));
+        // The bare one is, once a moment has passed and it is deployed.
+        n.code.lock().unwrap().insert(hex::encode(&bare), "0x6001".into());
+        assert!(!c.unknown(&f).contains(&bare));
+        tokio::time::sleep(NO_CODE_FOR).await;
+        c.recognize(&f).await;
+        assert!(c.cov.read().unwrap().members.contains_key(&bare));
+        // Its opening comes later and changes nothing.
+        let k = (transfer, 2u8, order);
+        c.promote(&[log_of(order, "Opened()", 20_000)]).await;
+        assert_eq!(c.cov.read().unwrap().mentions[&k].0, 19_950);
+        // Transfers into an order nobody met yet bring it in too.
+        let fresh = [6u8; 20];
+        n.code.lock().unwrap().insert(hex::encode(&fresh), "0x6001".into());
+        c.recognize(&Filter {
+            topics: vec![Some(vec![transfer]), None, Some(vec![hex::address_topic(&fresh)])],
+            ..by_address(&[[9u8; 20]], 20_000)
+        })
+        .await;
+        assert!(c.cov.read().unwrap().members.contains_key(&fresh));
+    }
+
+    #[tokio::test]
+    async fn reading_code_for_queries_is_bounded() {
+        let (_n, cfg) = node(20_000, 100_000).await;
+        let c = chain_at("bounded", 1_001, vec![cfg]).await;
+        order_rules(&c);
+        let many = |from: usize, n: usize| -> Vec<[u8; 20]> {
+            (from..from + n)
+                .map(|i| {
+                    let mut a = [7u8; 20];
+                    a[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    a
+                })
+                .collect()
+        };
+        // More than one query's share: none is read.
+        assert!(c.unknown(&by_address(&many(0, ASK_FAN + 1), 20_000)).is_empty());
+        // The same address twice counts once.
+        let mut twice = many(0, 1);
+        twice.extend(many(0, 1));
+        assert_eq!(c.unknown(&by_address(&twice, 20_000)).len(), 1);
+        // A minute's reads, then no more.
+        let mut read = 1;
+        for q in 0..20 {
+            read += c.unknown(&by_address(&many(100 * q, ASK_FAN), 20_000)).len();
+        }
+        assert_eq!(read, ASK_A_MINUTE as usize);
+        let mut a = Asked::default();
+        let t = Instant::now();
+        assert_eq!(a.allow(ASK_A_MINUTE as usize, t), ASK_A_MINUTE as usize);
+        assert_eq!(a.allow(1, t + Duration::from_secs(59)), 0);
+        assert_eq!(a.allow(1, t + Duration::from_secs(60)), 1);
     }
 }

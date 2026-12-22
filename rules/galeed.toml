@@ -141,13 +141,15 @@ signature = "WithdrawalInitiated(address,address,address,address,uint256,bytes)"
 
 # ---------------------------------------------------------------- code classes
 
-# Eravon order instances: EIP-1167 proxies to a logic contract. Each instance emits
-# Opened in the transaction that deploys it, so its first log marks its birth block.
+# Eravon order instances: EIP-1167 proxies to a logic contract. An order is deployed in one
+# transaction and emits its first event in a later one, usually within a few blocks: Opened
+# when it opens, or Refunded when it was paid for and is refunded without ever opening. That
+# first log is taken as its birth.
 # `events` is every event either logic contract emits (the current one and the Sepolia
 # trial), with the venue interface's Seated, Committed and Anchored.
 [[class]]
 name = "eravon-instance"
-via = ["Opened(bytes32,address,address,address,uint256,bytes32)"]
+via = ["Opened(bytes32,address,address,address,uint256,bytes32)", "Refunded(uint8)"]
 eip1167 = ["0x63c2C2a4b21Ad15d68F2A42e746feDB1D8470875", "0x092d6f5B8078441958cD165919041e3AeEA01Bca"]
 birth = "first-log"
 events = [
