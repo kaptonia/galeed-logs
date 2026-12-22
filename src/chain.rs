@@ -12,16 +12,34 @@ use crate::config::{Birth, ChainConfig, ChainRules, Mention};
 use crate::db::{self, ChainRow, Store};
 use crate::hex;
 use crate::log::{Filter, Log};
-use crate::upstream::{fetch_range, first_ok, Client, Header, Keys, Upstream, UpstreamSet, BULK, QUICK};
+use crate::upstream::{fetch_prefix, fetch_range, first_ok, Client, Header, Keys, Upstream, UpstreamSet, BULK, QUICK};
 
-/// Largest span the follower or the backfiller commits at once.
+/// Largest span the backfiller reads at once. What it read before a failure is kept.
 const COMMIT_SPAN: u64 = 50_000;
+
+/// Largest span the follower commits at once. A follower commit needs its addresses and its
+/// signatures read to the same block, so catching up goes in steps small enough that a rate
+/// limit costs one step, not the whole stretch.
+const FOLLOW_SPAN: u64 = 1_000;
+
+/// Largest span compared with another upstream at once.
+const RECONCILE_SPAN: u64 = 5_000;
+/// The comparison starts this long after the service, and runs again this often.
+const RECONCILE_FIRST: Duration = Duration::from_secs(600);
+const RECONCILE_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Rest between two compared spans, and after every other upstream refused one.
+const RECONCILE_PAUSE: Duration = Duration::from_secs(2);
+const RECONCILE_RETRY: Duration = Duration::from_secs(600);
+/// No span compared for this long raises an alarm.
+const UNCHECKED_ALARM: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone, Default)]
 pub struct Coverage {
     pub start_block: u64,
     pub head: u64,
     pub head_hash: [u8; 32],
+    /// The head block's own time, Unix seconds.
+    pub head_time: u64,
     pub final_num: u64,
     pub final_hash: [u8; 32],
     /// address -> (from_block, covered_to)
@@ -175,7 +193,6 @@ impl Coverage {
 #[derive(Debug, Default, Clone)]
 pub struct Status {
     pub upstream_head: u64,
-    pub behind_since: Option<Instant>,
     pub last_error: Option<String>,
     pub halted: Option<String>,
     pub lagging_entries: usize,
@@ -200,6 +217,8 @@ pub struct Chain {
     alarms: Arc<Alarms>,
     stop: AtomicBool,
     final_checked: AtomicU64,
+    /// The last block compared with another upstream.
+    pub checked: AtomicU64,
 }
 
 fn set_of(list: &[crate::config::UpstreamConfig]) -> Result<UpstreamSet> {
@@ -255,6 +274,7 @@ impl Chain {
             alarms,
             stop: AtomicBool::new(false),
             final_checked: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
         });
         chain.init().await?;
         Ok(chain)
@@ -278,12 +298,17 @@ impl Chain {
                 head_hash: latest.hash,
                 final_num: latest.number,
                 final_hash: latest.hash,
+                updated_at: latest.time,
             };
             self.store.write(move |c| db::insert_chain(c, id, &row)).await?;
             tracing::info!(chain = id, head = latest.number, "new chain, starting from the current head");
         }
         self.sync_rules().await?;
-        self.reload().await
+        self.reload().await?;
+        let first = self.cov.read().unwrap().final_num;
+        let checked = self.store.write(move |c| db::load_checked(c, id, first)).await?;
+        self.checked.store(checked, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Insert rules that are not in the database yet. Existing entries are kept.
@@ -349,6 +374,8 @@ impl Chain {
             start_block: row.start_block,
             head: row.head_num,
             head_hash: row.head_hash,
+            // Until a header tells: the head was committed no earlier than it was mined.
+            head_time: row.updated_at,
             final_num: row.final_num,
             final_hash: row.final_hash,
             ..Default::default()
@@ -383,8 +410,19 @@ impl Chain {
                 cov.ended.insert((m.topic0, m.pos, m.address), u);
             }
         }
-        *self.cov.write().unwrap() = cov;
+        let mut c = self.cov.write().unwrap();
+        if c.head == cov.head && c.head_time > 0 {
+            cov.head_time = c.head_time;
+        }
+        *c = cov;
         Ok(())
+    }
+
+    /// How old the newest indexed block is, in seconds; 0 while it is as fresh as the chain's
+    /// own block interval allows. It depends on nothing but that block and the clock, so it
+    /// grows whatever keeps the index from advancing.
+    pub fn behind_seconds(&self) -> u64 {
+        behind(self.cov.read().unwrap().head_time, db::now() as u64, fast_chain(self.id))
     }
 
     pub fn stop(&self) {
@@ -529,10 +567,12 @@ impl Chain {
             st.upstream_head = latest.number;
         }
         if latest.number <= h {
-            self.mark_behind(false);
+            if latest.number == h && latest.hash == head_hash {
+                self.cov.write().unwrap().head_time = latest.time;
+            }
             return Ok(false);
         }
-        let end = latest.number.min(h + COMMIT_SPAN);
+        let end = latest.number.min(h + FOLLOW_SPAN);
         let next = if latest.number == h + 1 {
             latest
         } else {
@@ -541,6 +581,11 @@ impl Chain {
         if next.parent != head_hash {
             self.reorg(h).await?;
             return Ok(true);
+        }
+        {
+            // The head is no newer than the block after it.
+            let mut c = self.cov.write().unwrap();
+            c.head_time = c.head_time.min(next.time);
         }
         let end_header = if end == latest.number {
             latest
@@ -580,21 +625,12 @@ impl Chain {
             }
             c.head = end;
             c.head_hash = end_header.hash;
+            c.head_time = end_header.time;
         }
         self.promote(&logs).await;
         self.end_mentions(&logs).await;
-        self.mark_behind(end < latest.number);
         self.status.lock().unwrap().last_error = None;
         Ok(end < latest.number)
-    }
-
-    fn mark_behind(&self, behind: bool) {
-        let mut st = self.status.lock().unwrap();
-        if behind {
-            st.behind_since.get_or_insert_with(Instant::now);
-        } else {
-            st.behind_since = None;
-        }
     }
 
     async fn reorg(self: &Arc<Self>, h: u64) -> Result<(), String> {
@@ -626,6 +662,7 @@ impl Chain {
             }
             c.head = fnum;
             c.head_hash = fhash;
+            c.head_time = canonical.time;
         }
         let id = self.id;
         let detail = format!("rolled back from {h} to {fnum}");
@@ -715,17 +752,27 @@ impl Chain {
             let head = self.cov.read().unwrap().head;
             let keys = job.keys.clone();
             let from = job.from;
-            let logs = if from <= head {
-                fetch_range(&self.client, &self.main, &keys, from, head, BULK).await?
+            if from <= head {
+                self.backfill_read(keys, from, head).await?;
             } else {
-                Vec::new()
-            };
-            self.commit_backfill(logs, keys, head).await?;
+                self.commit_backfill(Vec::new(), keys, head).await?;
+            }
         } else {
-            let logs = fetch_range(&self.client, &self.main, &job.keys, job.from, job.to, BULK).await?;
-            self.commit_backfill(logs, job.keys, job.to).await?;
+            self.backfill_read(job.keys, job.from, job.to).await?;
         }
         Ok(true)
+    }
+
+    /// Read a stretch and keep whatever was read, also when the upstreams stop half way.
+    async fn backfill_read(self: &Arc<Self>, keys: Keys, from: u64, to: u64) -> Result<(), String> {
+        let r = fetch_prefix(&self.client, &self.main, &keys, from, to, BULK).await;
+        if r.next > from {
+            self.commit_backfill(r.logs, keys, r.next - 1).await?;
+        }
+        match r.error {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
     }
 
     async fn commit_backfill(self: &Arc<Self>, logs: Vec<Log>, keys: Keys, to: u64) -> Result<(), String> {
@@ -1042,40 +1089,96 @@ impl Chain {
     // ------------------------------------------------------------ reconcile
 
     /// Every few hours, read the newly finalized stretch again from another upstream and
-    /// compare it with the index. A difference raises an alarm; nothing is rewritten.
+    /// compare it with the index. A difference raises an alarm; nothing is rewritten. The
+    /// stretch is compared span by span and each compared span is recorded, so a refusal or a
+    /// restart resumes where the comparison stopped.
     pub async fn reconcile(self: Arc<Self>) {
-        let mut done_to = self.cov.read().unwrap().final_num;
+        let mut wait = RECONCILE_FIRST;
+        let mut advanced = Instant::now();
         loop {
-            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            tokio::time::sleep(wait).await;
             if self.stopped() {
                 return;
             }
-            if self.main.list.iter().filter(|u| !u.standby).count() < 2 {
-                continue;
+            let before = self.checked.load(Ordering::Relaxed);
+            let done = self.reconcile_pass(RECONCILE_PAUSE).await;
+            let now = self.checked.load(Ordering::Relaxed);
+            if done.is_ok() || now > before {
+                advanced = Instant::now();
             }
-            let fin = self.cov.read().unwrap().final_num;
-            if fin <= done_to {
-                continue;
-            }
-            match self.reconcile_range(done_to + 1, fin).await {
-                Ok(None) => done_to = fin,
-                Ok(Some(diff)) => {
-                    let id = self.id;
-                    let d2 = diff.clone();
-                    let _ = self.store.write(move |c| db::audit(c, id, "reconcile", &d2)).await;
-                    self.alarms.raise(&format!("reconcile-{id}"), &format!("chain {id}: {diff}")).await;
-                    done_to = fin;
+            wait = match done {
+                Ok(()) => RECONCILE_EVERY,
+                Err(e) => {
+                    tracing::warn!(chain = self.id, checked = now, "reconcile: {e}");
+                    if advanced.elapsed() >= UNCHECKED_ALARM {
+                        let id = self.id;
+                        self.alarms
+                            .raise(
+                                &format!("unchecked-{id}"),
+                                &format!("chain {id}: nothing past block {now} could be compared with another upstream for a day; last error: {e}"),
+                            )
+                            .await;
+                    }
+                    RECONCILE_RETRY
                 }
-                Err(e) => tracing::warn!(chain = self.id, "reconcile: {e}"),
-            }
+            };
         }
     }
 
-    async fn reconcile_range(self: &Arc<Self>, from: u64, to: u64) -> Result<Option<String>, String> {
-        // The next regular upstream after the current one; standby upstreams keep their quota.
-        let Some(&other) = self.main.order().iter().skip(1).find(|&&i| !self.main.list[i].standby) else {
-            return Ok(None);
-        };
+    /// Compare from the last compared block to the finalized one. An error means every other
+    /// upstream refused the next span; the spans before it are done.
+    async fn reconcile_pass(self: &Arc<Self>, pause: Duration) -> Result<(), String> {
+        let mut span = RECONCILE_SPAN;
+        while !self.stopped() {
+            let from = self.checked.load(Ordering::Relaxed) + 1;
+            let fin = self.cov.read().unwrap().final_num;
+            if from > fin {
+                return Ok(());
+            }
+            // The regular upstreams the index is not reading from now, the widest first;
+            // standby upstreams keep their quota.
+            let current = self.main.current_index();
+            let mut others: Vec<usize> = (0..self.main.list.len()).filter(|&i| i != current && !self.main.list[i].standby).collect();
+            if others.is_empty() {
+                return Ok(());
+            }
+            others.sort_by_key(|&i| std::cmp::Reverse(self.main.list[i].width()));
+            let mut errors = Vec::new();
+            let mut found = None;
+            for i in others {
+                let to = fin.min(from + span.min(self.main.list[i].width()) - 1);
+                match self.reconcile_range(i, from, to).await {
+                    Ok(c) => {
+                        found = Some((c, to));
+                        break;
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
+            let Some((c, to)) = found else { return Err(errors.join("; ")) };
+            let id = self.id;
+            match c {
+                Compared::Same => {}
+                Compared::TooMany if to > from => {
+                    span = (to - from).div_ceil(2);
+                    continue;
+                }
+                Compared::TooMany => return Err(format!("block {from} holds too many logs to compare")),
+                Compared::Differs(diff) => {
+                    let d2 = diff.clone();
+                    let _ = self.store.write(move |c| db::audit(c, id, "reconcile", &d2)).await;
+                    self.alarms.raise(&format!("reconcile-{id}"), &format!("chain {id}: {diff}")).await;
+                }
+            }
+            self.store.write(move |c| db::set_checked(c, id, to)).await.map_err(|e| e.to_string())?;
+            self.checked.store(to, Ordering::Relaxed);
+            tokio::time::sleep(pause).await;
+        }
+        Ok(())
+    }
+
+    /// Compare `[from, to]` with what upstream `other` alone answers.
+    async fn reconcile_range(self: &Arc<Self>, other: usize, from: u64, to: u64) -> Result<Compared, String> {
         let single = UpstreamSet::new(vec![self.main.list[other].clone()]);
         let (addrs, topics, mentions): (Vec<[u8; 20]>, Vec<[u8; 32]>, Vec<Keys>) = {
             let c = self.cov.read().unwrap();
@@ -1127,13 +1230,13 @@ impl Chain {
             let id = self.id;
             let mine = match self.store.read(move |c| db::query(c, id, &f)).await.map_err(|e| e.to_string())? {
                 db::QueryOut::Rows(r) => r,
-                db::QueryOut::TooMany => return Ok(None),
+                db::QueryOut::TooMany => return Ok(Compared::TooMany),
             };
             let mut theirs = theirs;
             dedup(&mut theirs);
             let strip = |v: &[Log]| v.iter().map(|l| Log { block_ts: None, ..l.clone() }).collect::<Vec<_>>();
             if strip(&mine) != strip(&theirs) {
-                return Ok(Some(format!(
+                return Ok(Compared::Differs(format!(
                     "blocks {from}..{to}: the index holds {} logs, {} answered {}",
                     mine.len(),
                     self.main.list[other].host,
@@ -1141,7 +1244,7 @@ impl Chain {
                 )));
             }
         }
-        Ok(None)
+        Ok(Compared::Same)
     }
 
     // ------------------------------------------------------------ admin
@@ -1166,6 +1269,23 @@ impl Chain {
             self.wake_backfill.notify_one();
         }
         Ok(added)
+    }
+}
+
+enum Compared {
+    Same,
+    Differs(String),
+    /// More logs than one query returns: compare a shorter span.
+    TooMany,
+}
+
+/// Seconds the index head's age counts as behind: 0 up to a few block intervals.
+fn behind(head_time: u64, now: u64, fast: bool) -> u64 {
+    let age = now.saturating_sub(head_time);
+    if age <= if fast { 10 } else { 30 } {
+        0
+    } else {
+        age
     }
 }
 
@@ -1552,5 +1672,236 @@ mod tests {
         assert_eq!(mention_from(&m, 5_000, 10), 1_000);
         m.since = None;
         assert_eq!(mention_from(&m, 5_000, 10), 10);
+    }
+
+    // ------------------------------------------------ a node that refuses and lags
+
+    /// A chain of empty blocks but for one log every hundred, served over JSON-RPC.
+    struct Node {
+        latest: AtomicU64,
+        fin: AtomicU64,
+        /// eth_getLogs calls answered before the node reports a rate limit.
+        budget: std::sync::atomic::AtomicI64,
+        calls: AtomicU64,
+        width: u64,
+        /// Leaves this block's log out.
+        hole: AtomicU64,
+    }
+
+    const ADDR: [u8; 20] = [0xaa; 20];
+    const GENESIS: u64 = 1_700_000_000;
+
+    fn block_hash(n: u64) -> String {
+        format!("0x{:064x}", n + 1)
+    }
+
+    fn answer(n: &Node, q: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let p = &q["params"][0];
+        let ok = |v: serde_json::Value| json!({"jsonrpc": "2.0", "id": 1, "result": v});
+        match q["method"].as_str().unwrap() {
+            "eth_blockNumber" => ok(json!(hex::quantity(n.latest.load(Ordering::Relaxed)))),
+            "eth_getBlockByNumber" => {
+                let b = match p.as_str().unwrap() {
+                    "latest" => n.latest.load(Ordering::Relaxed),
+                    "finalized" => n.fin.load(Ordering::Relaxed),
+                    x => hex::parse_quantity(x).unwrap(),
+                };
+                ok(json!({"number": hex::quantity(b), "hash": block_hash(b), "parentHash": block_hash(b - 1), "timestamp": hex::quantity(GENESIS + b)}))
+            }
+            "eth_getLogs" => {
+                n.calls.fetch_add(1, Ordering::Relaxed);
+                if n.budget.fetch_sub(1, Ordering::Relaxed) <= 0 {
+                    return json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32005, "message": "rate limit exceeded"}});
+                }
+                let at = |k: &str| hex::parse_quantity(p[k].as_str().unwrap()).unwrap();
+                let (from, to) = (at("fromBlock"), at("toBlock"));
+                assert!(to - from < n.width);
+                let hole = n.hole.load(Ordering::Relaxed);
+                let logs: Vec<_> = (from..=to)
+                    .filter(|b| b % 100 == 0 && *b != hole)
+                    .map(|b| {
+                        json!({"address": hex::encode(&ADDR), "topics": [hex::encode(&hex::topic0_of("Seen()"))], "data": "0x",
+                            "blockNumber": hex::quantity(b), "blockHash": block_hash(b), "transactionHash": block_hash(b),
+                            "transactionIndex": "0x0", "logIndex": "0x0"})
+                    })
+                    .collect();
+                ok(json!(logs))
+            }
+            m => panic!("{m}"),
+        }
+    }
+
+    async fn node(latest: u64, width: u64) -> (Arc<Node>, crate::config::UpstreamConfig) {
+        let n = Arc::new(Node {
+            latest: AtomicU64::new(latest),
+            fin: AtomicU64::new(latest),
+            budget: std::sync::atomic::AtomicI64::new(i64::MAX),
+            calls: AtomicU64::new(0),
+            width,
+            hole: AtomicU64::new(0),
+        });
+        let served = n.clone();
+        let app = axum::Router::new().fallback(move |body: axum::Json<serde_json::Value>| {
+            let n = served.clone();
+            async move { axum::Json(answer(&n, &body.0)) }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let cfg = crate::config::UpstreamConfig::Full {
+            url,
+            max_blocks: Some(width),
+            standby: false,
+        };
+        (n, cfg)
+    }
+
+    async fn chain_at(name: &str, start: u64, upstreams: Vec<crate::config::UpstreamConfig>) -> Arc<Chain> {
+        let dir = std::env::temp_dir().join(format!("galeed-logs-chain-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db"), 2).unwrap();
+        let cfg = ChainConfig {
+            id: 8453,
+            upstreams,
+            archive: vec![],
+            forward: vec![],
+            poll_ms: Some(10),
+            start_block: None,
+            names: vec![],
+        };
+        let rules = ChainRules {
+            contracts: vec![crate::config::Contract {
+                name: "k".into(),
+                address: ADDR,
+                deploy: start,
+            }],
+            events: vec![crate::config::Event {
+                signature: "Seen()".into(),
+                topic0: hex::topic0_of("Seen()"),
+            }],
+            classes: vec![],
+            mentions: vec![],
+            start_block: Some(start),
+        };
+        Chain::open(&cfg, rules, store, Client::new(), Arc::new(Alarms::new(None, "t".into())))
+            .await
+            .unwrap()
+    }
+
+    async fn held(c: &Arc<Chain>) -> u64 {
+        let id = c.id;
+        c.store.read(move |x| db::count_logs(x, id)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn catching_up_keeps_what_it_read_before_a_rate_limit() {
+        let (n, cfg) = node(1_000, 1_000).await;
+        let c = chain_at("follow", 1_001, vec![cfg]).await;
+        while c.backfill_step().await.unwrap() {}
+        // The outage: 32,000 blocks behind, and the node answers nine log calls at a time.
+        n.latest.store(33_000, Ordering::Relaxed);
+        let mut tries = 0;
+        let mut head = 1_000;
+        while c.cov.read().unwrap().head < 33_000 {
+            n.budget.store(9, Ordering::Relaxed);
+            while matches!(c.round().await, Ok(true)) {}
+            let now = c.cov.read().unwrap().head;
+            assert!(now > head, "no progress at {now}");
+            head = now;
+            tries += 1;
+        }
+        // Two calls a step: four steps a try.
+        assert_eq!(tries, 8);
+        assert_eq!(held(&c).await, 320);
+    }
+
+    #[tokio::test]
+    async fn a_backfill_keeps_what_it_read_before_a_rate_limit() {
+        let (n, cfg) = node(33_000, 1_000).await;
+        let c = chain_at("backfill", 1_001, vec![cfg]).await;
+        let mut tries = 0;
+        loop {
+            n.budget.store(10, Ordering::Relaxed);
+            let mut r = c.backfill_step().await;
+            while matches!(r, Ok(true)) {
+                r = c.backfill_step().await;
+            }
+            tries += 1;
+            assert!(tries < 20);
+            if r.is_ok() {
+                break;
+            }
+        }
+        assert_eq!(held(&c).await, 320);
+        assert!(c.cov.read().unwrap().watch.values().all(|(_, to)| *to == 33_000));
+    }
+
+    #[tokio::test]
+    async fn the_age_of_the_head_shows_whatever_stops_it() {
+        assert_eq!(behind(1_000, 1_010, true), 0);
+        assert_eq!(behind(1_000, 1_011, true), 11);
+        assert_eq!(behind(1_000, 1_030, false), 0);
+        assert_eq!(behind(1_000, 1_100, false), 100);
+        assert_eq!(behind(1_000, 990, false), 0);
+        let now = db::now() as u64;
+        let (n, cfg) = node(now - GENESIS, 1_000).await;
+        let c = chain_at("age", now - GENESIS, vec![cfg]).await;
+        while c.backfill_step().await.unwrap() {}
+        assert!(!c.round().await.unwrap());
+        assert_eq!(c.behind_seconds(), 0);
+        // The head stops while every round fails: the age is reported all the same.
+        c.cov.write().unwrap().head_time -= 100;
+        n.budget.store(0, Ordering::Relaxed);
+        n.latest.fetch_add(5, Ordering::Relaxed);
+        assert!(c.round().await.is_err());
+        assert!(c.behind_seconds() >= 100, "{}", c.behind_seconds());
+        // And it is gone once the head moves.
+        n.budget.store(100, Ordering::Relaxed);
+        c.round().await.unwrap();
+        assert_eq!(c.behind_seconds(), 0);
+    }
+
+    #[tokio::test]
+    async fn reconcile_resumes_after_a_refusal_and_a_restart_and_finds_a_gap() {
+        let (_a, main) = node(1_000, 10_000).await;
+        let (b, other) = node(1_000, 1_000).await;
+        let (narrow, third) = node(1_000, 100).await;
+        let all = vec![main, other, third];
+        let c = chain_at("reconcile", 1_001, all.clone()).await;
+        while c.backfill_step().await.unwrap() {}
+        for x in [&_a, &b, &narrow] {
+            x.latest.store(21_000, Ordering::Relaxed);
+            x.fin.store(21_000, Ordering::Relaxed);
+        }
+        while c.round().await.unwrap() {}
+        c.maybe_update_final().await;
+        let (cur, before) = (c.main.current_index(), narrow.calls.load(Ordering::Relaxed));
+        assert_eq!(cur, 0);
+        // The wide upstream answers, and stops half way; the narrow one refuses.
+        b.budget.store(9, Ordering::Relaxed);
+        narrow.budget.store(0, Ordering::Relaxed);
+        assert!(c.reconcile_pass(Duration::ZERO).await.is_err());
+        assert_eq!(c.checked.load(Ordering::Relaxed), 5_000);
+        assert_eq!(narrow.calls.load(Ordering::Relaxed), before + 1);
+        // A restart resumes from there. The other upstream now holds a log fewer.
+        drop(c);
+        let c = chain_at("reconcile", 1_001, all).await;
+        assert_eq!(c.checked.load(Ordering::Relaxed), 5_000);
+        b.budget.store(1_000, Ordering::Relaxed);
+        b.hole.store(9_500, Ordering::Relaxed);
+        c.reconcile_pass(Duration::ZERO).await.unwrap();
+        assert_eq!(c.checked.load(Ordering::Relaxed), 21_000);
+        let found: Vec<String> = c
+            .store
+            .read(|x| {
+                let mut st = x.prepare("SELECT detail FROM audit WHERE kind = 'reconcile'")?;
+                let r = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                Ok(r)
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("blocks 9001..10000: the index holds 10 logs"), "{found:?}");
     }
 }

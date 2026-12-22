@@ -84,6 +84,8 @@ impl Upstream {
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
     pub number: u64,
+    /// Unix seconds.
+    pub time: u64,
     pub hash: [u8; 32],
     pub parent: [u8; 32],
 }
@@ -294,6 +296,7 @@ fn without_url(e: &reqwest::Error) -> String {
 pub fn parse_header(v: &Value) -> Option<Header> {
     Some(Header {
         number: hex::parse_quantity(v.get("number")?.as_str()?)?,
+        time: hex::parse_quantity(v.get("timestamp")?.as_str()?)?,
         hash: hex::fixed(v.get("hash")?.as_str()?)?,
         parent: hex::fixed(v.get("parentHash")?.as_str()?)?,
     })
@@ -398,9 +401,26 @@ pub fn after_error(u: &Upstream, e: &UpErr, span: u64) -> Next {
     }
 }
 
-/// Fetch our logs over `[from, to]`, cutting the span to each upstream's width and failing
-/// over between upstreams.
+/// Fetch our logs over `[from, to]`, all of it or an error.
 pub async fn fetch_range(client: &Client, set: &UpstreamSet, keys: &Keys, from: u64, to: u64, deadline: Duration) -> Result<Vec<Log>, String> {
+    let r = fetch_prefix(client, set, keys, from, to, deadline).await;
+    match r.error {
+        None => Ok(r.logs),
+        Some(e) => Err(e),
+    }
+}
+
+/// What was read before the upstreams stopped answering: every log in `[from, next)`.
+pub struct Prefix {
+    pub logs: Vec<Log>,
+    pub next: u64,
+    /// Why the read stopped short; None when it reached the end.
+    pub error: Option<String>,
+}
+
+/// Fetch our logs over `[from, to]`, cutting the span to each upstream's width and failing
+/// over between upstreams. When none answers, what was read so far is returned with the error.
+pub async fn fetch_prefix(client: &Client, set: &UpstreamSet, keys: &Keys, from: u64, to: u64, deadline: Duration) -> Prefix {
     let mut out = Vec::new();
     let mut at = from;
     while at <= to {
@@ -431,13 +451,21 @@ pub async fn fetch_range(client: &Client, set: &UpstreamSet, keys: &Keys, from: 
         if !done {
             let e = format!("no upstream answered blocks {at}..{to}: {}", errors.join("; "));
             set.note_error(&e);
-            return Err(e);
+            return Prefix {
+                logs: out,
+                next: at,
+                error: Some(e),
+            };
         }
         if at == 0 {
             break; // to was u64::MAX-ish guard
         }
     }
-    Ok(out)
+    Prefix {
+        logs: out,
+        next: at,
+        error: None,
+    }
 }
 
 /// Ask the upstreams in order for one call; fail over on any error.

@@ -306,13 +306,13 @@ async fn watchdog(app: Arc<rpc::App>, alarms: Arc<Alarms>, data_dir: PathBuf) {
             if let Some(h) = &st.halted {
                 alarms.raise(&format!("halt-{id}"), h).await;
             }
-            let behind = st.behind_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let behind = c.behind_seconds();
             if behind > app.lag_alarm {
                 alarms
                     .raise(
                         &format!("lag-{id}"),
                         &format!(
-                            "chain {id} has been behind the upstream head for {behind} s; last error: {}",
+                            "chain {id}: the newest indexed block is {behind} s old; last error: {}",
                             st.last_error.unwrap_or_default()
                         ),
                     )

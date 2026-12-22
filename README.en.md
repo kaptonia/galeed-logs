@@ -48,8 +48,8 @@ Logs come back byte-identical to geth: lowercase addresses and hashes, quantitie
 
 ### Following the head and backfilling
 
-- **Following:** one loop per chain asks the upstream for the newest block, every 0.5 s on Base and Base Sepolia, every second on the other L2s and every 4 s on mainnet and Sepolia, and stores the collected logs in the new blocks. A call at the head that gets no answer within 1 s moves to the next upstream. When the head stalls for two poll intervals (at least a second), and every 10 seconds, all of the chain's upstreams are asked for their newest block. On a stall, if the current upstream has nothing newer and another one is ahead, following moves to the upstream with the newest block; on the 10-second check it moves when the current upstream has still not reached the block another reported at the previous check. Stale numbers, slow answers and silence are all handled this way, and the other upstreams' quota is left alone while all is well. Every round checks the new block's parent hash against the stored head; on a mismatch it treats it as a reorg, rolls back to the last finalized block and fetches again. If the finalized block itself no longer matches, following stops and an alarm goes out.
-- **Backfill:** on first start, after a rule is added, or when a contract is newly recognised, each entry is filled from its own start up to the head. Lagging entries are merged into shared requests, cut to the span the upstream accepts, and halved when the upstream refuses the span or cannot answer a wide one within 3 s. Rate limits, failures, and narrow spans of up to 100 blocks still unanswered after 3 s move to the next upstream.
+- **Following:** one loop per chain asks the upstream for the newest block, every 0.5 s on Base and Base Sepolia, every second on the other L2s and every 4 s on mainnet and Sepolia, and stores the collected logs in the new blocks. A call at the head that gets no answer within 1 s moves to the next upstream. When the head stalls for two poll intervals (at least a second), and every 10 seconds, all of the chain's upstreams are asked for their newest block. On a stall, if the current upstream has nothing newer and another one is ahead, following moves to the upstream with the newest block; on the 10-second check it moves when the current upstream has still not reached the block another reported at the previous check. Stale numbers, slow answers and silence are all handled this way, and the other upstreams' quota is left alone while all is well. When behind, it advances at most 1,000 blocks at a time and stores each step, so a rate limit costs only the current step. Every round checks the new block's parent hash against the stored head; on a mismatch it treats it as a reorg, rolls back to the last finalized block and fetches again. If the finalized block itself no longer matches, following stops and an alarm goes out.
+- **Backfill:** on first start, after a rule is added, or when a contract is newly recognised, each entry is filled from its own start up to the head. Lagging entries are merged into shared requests, cut to the span the upstream accepts, and halved when the upstream refuses the span or cannot answer a wide one within 3 s. Rate limits, failures, and narrow spans of up to 100 blocks still unanswered after 3 s move to the next upstream. When every upstream refuses, what was read so far is stored and the next attempt resumes there.
 - **Fresh tail:** when a query's `toBlock` is above the indexed head, the service runs a round first and waits up to 5 seconds; if it still cannot reach the block it answers `header not found`, as geth does for blocks not yet produced.
 
 ### Logs only
@@ -58,7 +58,7 @@ The service answers `eth_getLogs`, `eth_blockNumber` and `eth_chainId`; every ot
 
 ### Trust and its limits
 
-Each stretch of history comes from one upstream and is shape-checked before storing: every log has its 8 compared fields well formed, lies inside the asked range, matches the asked addresses or signatures, and has a unique index within its block; a failing segment is dropped and fetched from another upstream. On chains with two or more upstreams, every 6 hours another upstream reads the newly finalized stretch again and compares it log by log; a difference raises an alarm.
+Each stretch of history comes from one upstream and is shape-checked before storing: every log has its 8 compared fields well formed, lies inside the asked range, matches the asked addresses or signatures, and has a unique index within its block; a failing segment is dropped and fetched from another upstream. On chains with two or more upstreams, ten minutes after start and every 6 hours from then on, an upstream the service is not following reads the newly finalized stretch again and compares it log by log; a difference raises an alarm. It compares at most 5,000 blocks at a time, asks the upstream that accepts the widest span first, and records each compared span, so a refusal or a restart resumes where it stopped; `checked` in `/health` shows how far it got.
 
 In the three apps logs mostly serve as an index, pointing at which contract and which transaction to look at; contract contents are read from public nodes and compared. For contracts that only emit events and keep no state (the Galeed and Zikaron registries), a log an upstream leaves out while answering in the right shape has nothing to be checked against. Several services run by different people, all in the apps' endpoint lists, turn this layer into a comparison as well.
 
@@ -171,12 +171,12 @@ sudo systemctl start galeed-logs
 
 With `[alarm]` set, these conditions send a JSON POST (`{"text": …, "content": …}`, accepted by Slack and Discord webhooks and Telegram `sendMessage?chat_id=` URLs), each at most once an hour:
 
-- a chain lags the upstream head by more than `lag_seconds`;
+- a chain's newest indexed block is older than `lag_seconds`, whatever stopped it;
 - a chain's finalized block no longer matches the upstream and following has stopped;
 - a chain has a single upstream;
 - the data disk is fuller than `disk_percent`;
 - more than 100 wide queries outside the index were refused in an hour;
-- the 6-hourly reconciliation differs from another upstream;
+- the 6-hourly reconciliation differs from another upstream, or no stretch could be compared for a whole day;
 - the daily backup failed.
 
 A dead service cannot report itself; point an external probe (UptimeRobot, say) at `/health` every minute. It answers 503 when a chain has stopped or lags.

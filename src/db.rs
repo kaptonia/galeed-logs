@@ -79,6 +79,10 @@ CREATE INDEX IF NOT EXISTS log_s0  ON log (chain_id, topic0, block_num, log_inde
 CREATE INDEX IF NOT EXISTS log_s1  ON log (chain_id, topic0, topic1, block_num, log_index);
 CREATE INDEX IF NOT EXISTS log_s2  ON log (chain_id, topic0, topic2, block_num, log_index);
 CREATE INDEX IF NOT EXISTS log_s3  ON log (chain_id, topic0, topic3, block_num, log_index);
+CREATE TABLE IF NOT EXISTS checked (
+  chain_id    INTEGER PRIMARY KEY,
+  to_block    INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (at INTEGER, chain_id INTEGER, kind TEXT, detail TEXT);
 "#;
 
@@ -107,6 +111,8 @@ pub struct ChainRow {
     pub head_hash: [u8; 32],
     pub final_num: u64,
     pub final_hash: [u8; 32],
+    /// When the row was last written, Unix seconds.
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -207,7 +213,7 @@ impl Store {
 
 pub fn load_chain(c: &Connection, chain: u64) -> Result<Option<ChainRow>> {
     Ok(c.query_row(
-        "SELECT start_block, head_num, head_hash, final_num, final_hash FROM chain WHERE chain_id = ?",
+        "SELECT start_block, head_num, head_hash, final_num, final_hash, updated_at FROM chain WHERE chain_id = ?",
         [chain as i64],
         |r| {
             Ok(ChainRow {
@@ -216,10 +222,25 @@ pub fn load_chain(c: &Connection, chain: u64) -> Result<Option<ChainRow>> {
                 head_hash: arr(r.get(2)?),
                 final_num: r.get::<_, i64>(3)? as u64,
                 final_hash: arr(r.get(4)?),
+                updated_at: r.get::<_, i64>(5)? as u64,
             })
         },
     )
     .optional()?)
+}
+
+/// The last block compared with another upstream; `first` on a chain never compared.
+pub fn load_checked(c: &Connection, chain: u64, first: u64) -> Result<u64> {
+    c.execute(
+        "INSERT OR IGNORE INTO checked (chain_id, to_block) VALUES (?, ?)",
+        params![chain as i64, first as i64],
+    )?;
+    Ok(c.query_row("SELECT to_block FROM checked WHERE chain_id = ?", [chain as i64], |r| r.get::<_, i64>(0))? as u64)
+}
+
+pub fn set_checked(c: &Connection, chain: u64, to: u64) -> Result<()> {
+    c.execute("UPDATE checked SET to_block = ? WHERE chain_id = ?", params![to as i64, chain as i64])?;
+    Ok(())
 }
 
 pub fn insert_chain(c: &Connection, chain: u64, row: &ChainRow) -> Result<()> {
@@ -765,6 +786,7 @@ mod tests {
                 head_hash: [0; 32],
                 final_num: 50,
                 final_hash: [0; 32],
+                updated_at: 0,
             },
         )
         .unwrap();

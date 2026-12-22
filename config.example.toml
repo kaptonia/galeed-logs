@@ -40,9 +40,10 @@ rules = "builtin"
 [[chain]]
 id = 1
 upstreams = [
+  { url = "https://rpc.flashbots.net", max_blocks = 2000 },
+  { url = "https://ethereum-rpc.publicnode.com", max_blocks = 1000 }, # recent blocks only
   "https://rpc.mevblocker.io",
   { url = "https://mainnet.gateway.tenderly.co", max_blocks = 1500 },
-  { url = "https://eth.drpc.org", max_blocks = 100 },
 ]
 
 [[chain]]

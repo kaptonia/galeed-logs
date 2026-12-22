@@ -314,7 +314,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
             (cov.head, cov.final_num, cov.watch.len(), cov.members.len(), cov.sigs.len(), cov.mentions.len())
         };
         let st = c.status.lock().unwrap().clone();
-        let behind = st.behind_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        let behind = c.behind_seconds();
         if st.halted.is_some() || behind > app.lag_alarm {
             ok = false;
         }
@@ -324,6 +324,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
             "upstream_head": st.upstream_head,
             "behind_seconds": behind,
             "finalized": fin,
+            "checked": c.checked.load(Ordering::Relaxed),
             "upstream": c.main.current().host,
             "upstreams": c.main.list.iter().enumerate().map(|(i, u)| json!({"host": u.host, "head": st.upstream_heads.get(i).copied().flatten(), "standby": u.standby})).collect::<Vec<_>>(),
             "contracts": nwatch,
