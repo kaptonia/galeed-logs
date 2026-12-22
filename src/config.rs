@@ -92,6 +92,10 @@ pub enum UpstreamConfig {
         /// head and never kept as the current upstream. For keyed upstreams with a small quota.
         #[serde(default)]
         standby: bool,
+        /// Log calls a UTC day the 6-hourly comparison may spend on this standby upstream when
+        /// every regular one refuses. Default 0: never.
+        #[serde(default)]
+        reconcile_calls: u64,
     },
 }
 
@@ -110,6 +114,12 @@ impl UpstreamConfig {
     }
     pub fn standby(&self) -> bool {
         matches!(self, UpstreamConfig::Full { standby: true, .. })
+    }
+    pub fn reconcile_calls(&self) -> u64 {
+        match self {
+            UpstreamConfig::Url(_) => 0,
+            UpstreamConfig::Full { reconcile_calls, .. } => *reconcile_calls,
+        }
     }
 }
 
@@ -238,6 +248,9 @@ impl Config {
             }
             for u in ch.upstreams.iter().chain(&ch.archive).chain(&ch.forward) {
                 u.url()?;
+                if u.reconcile_calls() > 0 && !u.standby() {
+                    bail!("chain {}: reconcile_calls is for upstreams marked standby = true", ch.id);
+                }
             }
         }
         c.readers = c.readers.clamp(1, 64);

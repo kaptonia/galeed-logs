@@ -31,7 +31,11 @@ rules = "builtin"
 # signature-only log queries. An upstream marked standby = true (a keyed node with a small free
 # quota, say) is asked only in a round where all the others failed, and is never checked for its
 # head or kept as the current upstream:
-#   { url = "env:BASE_KEYED_URL", max_blocks = 10, standby = true },
+#   { url = "env:BASE_KEYED_URL", max_blocks = 1000, standby = true, reconcile_calls = 5000 },
+# reconcile_calls lets the 6-hourly comparison go on with a standby upstream once every other
+# node refused, for at most that many eth_getLogs a UTC day; without it the comparison never
+# asks a standby upstream. Leave part of the free quota to the follower, and divide the number
+# between the chains that share one key.
 #
 # Backfill reads each chain from its start block, so the first upstreams must keep full
 # history (an archive or a node with full logs). Nodes that keep only recent blocks are

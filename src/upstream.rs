@@ -41,6 +41,8 @@ pub struct Upstream {
     streak: AtomicU32,
     /// Asked only after every other upstream failed; see `UpstreamSet::order`.
     pub standby: bool,
+    /// Log calls a UTC day the comparison may spend on this standby upstream; 0 is never.
+    pub reconcile_calls: u64,
 }
 
 impl Upstream {
@@ -56,10 +58,15 @@ impl Upstream {
             width: AtomicU64::new(max),
             streak: AtomicU32::new(0),
             standby: false,
+            reconcile_calls: 0,
         }
     }
     pub fn standby(mut self, standby: bool) -> Upstream {
         self.standby = standby;
+        self
+    }
+    pub fn reconcile_calls(mut self, calls: u64) -> Upstream {
+        self.reconcile_calls = calls;
         self
     }
     pub fn width(&self) -> u64 {
@@ -321,6 +328,8 @@ pub struct UpstreamSet {
     current: AtomicUsize,
     switched_at: Mutex<Option<Instant>>,
     pub last_error: Mutex<Option<String>>,
+    /// Log calls made through this set, answered or not.
+    pub asked: AtomicU64,
 }
 
 const RETURN_AFTER: Duration = Duration::from_secs(600);
@@ -332,6 +341,7 @@ impl UpstreamSet {
             current: AtomicUsize::new(0),
             switched_at: Mutex::new(None),
             last_error: Mutex::new(None),
+            asked: AtomicU64::new(0),
         }
     }
 
@@ -430,6 +440,7 @@ pub async fn fetch_prefix(client: &Client, set: &UpstreamSet, keys: &Keys, from:
             let u = set.list[i].clone();
             loop {
                 let end = to.min(at.saturating_add(u.width() - 1));
+                set.asked.fetch_add(1, Ordering::Relaxed);
                 match client.logs(&u, keys, at, end, deadline).await {
                     Ok(mut logs) => {
                         u.widen();

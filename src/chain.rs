@@ -30,6 +30,9 @@ const RECONCILE_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Rest between two compared spans, and after every other upstream refused one.
 const RECONCILE_PAUSE: Duration = Duration::from_secs(2);
 const RECONCILE_RETRY: Duration = Duration::from_secs(600);
+/// Refusals in a row by a standby upstream that end a pass. Its free quota has a small
+/// per-second share, and a moment later it answers again.
+const STANDBY_REFUSALS: u32 = 3;
 /// No span compared for this long raises an alarm.
 const UNCHECKED_ALARM: Duration = Duration::from_secs(24 * 3600);
 
@@ -224,7 +227,11 @@ pub struct Chain {
 fn set_of(list: &[crate::config::UpstreamConfig]) -> Result<UpstreamSet> {
     let mut v = Vec::new();
     for u in list {
-        v.push(Arc::new(Upstream::new(u.url()?, u.max_blocks()).standby(u.standby())));
+        v.push(Arc::new(
+            Upstream::new(u.url()?, u.max_blocks())
+                .standby(u.standby())
+                .reconcile_calls(u.reconcile_calls()),
+        ));
     }
     Ok(UpstreamSet::new(v))
 }
@@ -1127,35 +1134,69 @@ impl Chain {
 
     /// Compare from the last compared block to the finalized one. An error means every other
     /// upstream refused the next span; the spans before it are done.
+    ///
+    /// A regular upstream that refused is left alone for the rest of the pass: the follower
+    /// may need it. Once all of them refused, a standby upstream with a daily allowance
+    /// for this goes on, until the allowance is spent.
     async fn reconcile_pass(self: &Arc<Self>, pause: Duration) -> Result<(), String> {
         let mut span = RECONCILE_SPAN;
+        let mut refused: HashMap<usize, String> = HashMap::new();
+        let mut stumbles = 0;
         while !self.stopped() {
             let from = self.checked.load(Ordering::Relaxed) + 1;
             let fin = self.cov.read().unwrap().final_num;
             if from > fin {
                 return Ok(());
             }
-            // The regular upstreams the index is not reading from now, the widest first;
-            // standby upstreams keep their quota.
+            // The upstreams the index is not reading from now: the regular ones, the widest
+            // first, then the standby ones that may be asked for this.
             let current = self.main.current_index();
-            let mut others: Vec<usize> = (0..self.main.list.len()).filter(|&i| i != current && !self.main.list[i].standby).collect();
+            let list = &self.main.list;
+            let mut others: Vec<usize> = (0..list.len())
+                .filter(|&i| i != current && (!list[i].standby || list[i].reconcile_calls > 0))
+                .collect();
             if others.is_empty() {
                 return Ok(());
             }
-            others.sort_by_key(|&i| std::cmp::Reverse(self.main.list[i].width()));
+            others.sort_by_key(|&i| (list[i].standby, std::cmp::Reverse(list[i].width())));
             let mut errors = Vec::new();
             let mut found = None;
+            let mut again = false;
             for i in others {
-                let to = fin.min(from + span.min(self.main.list[i].width()) - 1);
-                match self.reconcile_range(i, from, to).await {
+                if let Some(e) = refused.get(&i) {
+                    errors.push(e.clone());
+                    continue;
+                }
+                let u = &list[i];
+                if u.standby && self.spent_today(u).await? >= u.reconcile_calls {
+                    errors.push(format!("{}: the {} calls allowed for today are spent", u.host, u.reconcile_calls));
+                    continue;
+                }
+                let to = fin.min(from + span.min(u.width()) - 1);
+                match self.reconcile_range(i, from, to, pause / 2).await {
                     Ok(c) => {
                         found = Some((c, to));
                         break;
                     }
-                    Err(e) => errors.push(e),
+                    Err(e) => {
+                        if u.standby {
+                            again = true;
+                        } else {
+                            refused.insert(i, e.clone());
+                        }
+                        errors.push(e);
+                    }
                 }
             }
-            let Some((c, to)) = found else { return Err(errors.join("; ")) };
+            let Some((c, to)) = found else {
+                stumbles += 1;
+                if again && stumbles < STANDBY_REFUSALS {
+                    tokio::time::sleep(pause * 5).await;
+                    continue;
+                }
+                return Err(errors.join("; "));
+            };
+            stumbles = 0;
             let id = self.id;
             match c {
                 Compared::Same => {}
@@ -1177,8 +1218,15 @@ impl Chain {
         Ok(())
     }
 
-    /// Compare `[from, to]` with what upstream `other` alone answers.
-    async fn reconcile_range(self: &Arc<Self>, other: usize, from: u64, to: u64) -> Result<Compared, String> {
+    /// The comparison's log calls to standby upstream `u` since midnight UTC.
+    async fn spent_today(&self, u: &Upstream) -> Result<u64, String> {
+        let (id, host, day) = (self.id, u.host.clone(), db::now() / 86_400);
+        self.store.read(move |c| db::spent(c, id, &host, day)).await.map_err(|e| e.to_string())
+    }
+
+    /// Compare `[from, to]` with what upstream `other` alone answers. Calls to a standby
+    /// upstream are `gap` apart and counted against its allowance.
+    async fn reconcile_range(self: &Arc<Self>, other: usize, from: u64, to: u64, gap: Duration) -> Result<Compared, String> {
         let single = UpstreamSet::new(vec![self.main.list[other].clone()]);
         let (addrs, topics, mentions): (Vec<[u8; 20]>, Vec<[u8; 32]>, Vec<Keys>) = {
             let c = self.cov.read().unwrap();
@@ -1226,8 +1274,22 @@ impl Chain {
             checks.push((keys, f));
         }
         for (keys, f) in checks {
-            let theirs = fetch_range(&self.client, &single, &keys, from, to, BULK).await?;
             let id = self.id;
+            let u = &self.main.list[other];
+            let before = single.asked.load(Ordering::Relaxed);
+            if u.standby && before > 0 {
+                tokio::time::sleep(gap).await;
+            }
+            let theirs = fetch_range(&self.client, &single, &keys, from, to, BULK).await;
+            if u.standby {
+                let (host, day) = (u.host.clone(), db::now() / 86_400);
+                let calls = single.asked.load(Ordering::Relaxed) - before;
+                self.store
+                    .write(move |c| db::add_spent(c, id, &host, day, calls))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let theirs = theirs?;
             let mine = match self.store.read(move |c| db::query(c, id, &f)).await.map_err(|e| e.to_string())? {
                 db::QueryOut::Rows(r) => r,
                 db::QueryOut::TooMany => return Ok(Compared::TooMany),
@@ -1753,6 +1815,7 @@ mod tests {
             url,
             max_blocks: Some(width),
             standby: false,
+            reconcile_calls: 0,
         };
         (n, cfg)
     }
@@ -1903,5 +1966,71 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("blocks 9001..10000: the index holds 10 logs"), "{found:?}");
+    }
+
+    fn standby(cfg: crate::config::UpstreamConfig, calls: u64) -> crate::config::UpstreamConfig {
+        let crate::config::UpstreamConfig::Full { url, max_blocks, .. } = cfg else {
+            unreachable!()
+        };
+        crate::config::UpstreamConfig::Full {
+            url,
+            max_blocks,
+            standby: true,
+            reconcile_calls: calls,
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_goes_on_with_a_standby_upstream_within_its_daily_allowance() {
+        let (a, main) = node(1_000, 10_000).await;
+        let (b, other) = node(1_000, 1_000).await;
+        let (k, keyed) = node(1_000, 1_000).await;
+        let (z, never) = node(1_000, 10_000).await;
+        let all = vec![main, other, standby(never, 0), standby(keyed, 20)];
+        let c = chain_at("standby", 1_001, all.clone()).await;
+        while c.backfill_step().await.unwrap() {}
+        for x in [&a, &b, &k, &z] {
+            x.latest.store(31_000, Ordering::Relaxed);
+            x.fin.store(31_000, Ordering::Relaxed);
+        }
+        while c.round().await.unwrap() {}
+        c.maybe_update_final().await;
+        assert_eq!(k.calls.load(Ordering::Relaxed) + z.calls.load(Ordering::Relaxed), 0);
+        // Two calls a span: the regular upstream answers two spans and refuses the third. It is
+        // asked no more, and the standby one goes on for the 20 calls it may be asked a day.
+        b.budget.store(4, Ordering::Relaxed);
+        let asked = b.calls.load(Ordering::Relaxed);
+        let e = c.reconcile_pass(Duration::ZERO).await.unwrap_err();
+        assert!(e.contains("the 20 calls allowed for today are spent"), "{e}");
+        assert_eq!(b.calls.load(Ordering::Relaxed), asked + 5);
+        assert_eq!(k.calls.load(Ordering::Relaxed), 20);
+        assert_eq!(c.checked.load(Ordering::Relaxed), 13_000);
+        // A restart does not renew the allowance.
+        drop(c);
+        let c = chain_at("standby", 1_001, all).await;
+        assert!(c.reconcile_pass(Duration::ZERO).await.is_err());
+        assert_eq!(k.calls.load(Ordering::Relaxed), 20);
+        // The next day does.
+        c.store
+            .write(|x| Ok(x.execute("UPDATE spent SET day = day - 1", []).map(|_| ())?))
+            .await
+            .unwrap();
+        // A refusal by the standby upstream is tried again at once, three times in a row at most.
+        k.budget.store(3, Ordering::Relaxed);
+        assert!(c.reconcile_pass(Duration::ZERO).await.is_err());
+        assert_eq!(c.checked.load(Ordering::Relaxed), 14_000);
+        assert_eq!(k.calls.load(Ordering::Relaxed), 20 + 3 + 3);
+        // With no allowance a standby upstream is never asked.
+        assert_eq!(z.calls.load(Ordering::Relaxed), 0);
+        // A gap is found through the standby upstream as well.
+        k.budget.store(1_000, Ordering::Relaxed);
+        k.hole.store(14_500, Ordering::Relaxed);
+        assert!(c.reconcile_pass(Duration::ZERO).await.is_err());
+        let found: i64 = c
+            .store
+            .read(|x| Ok(x.query_row("SELECT count(*) FROM audit WHERE kind = 'reconcile'", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(found, 1);
     }
 }

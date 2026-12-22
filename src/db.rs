@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS checked (
   chain_id    INTEGER PRIMARY KEY,
   to_block    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS spent (
+  chain_id    INTEGER NOT NULL,
+  host        TEXT    NOT NULL,
+  day         INTEGER NOT NULL,
+  calls       INTEGER NOT NULL,
+  PRIMARY KEY (chain_id, host)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS audit (at INTEGER, chain_id INTEGER, kind TEXT, detail TEXT);
 "#;
 
@@ -240,6 +247,27 @@ pub fn load_checked(c: &Connection, chain: u64, first: u64) -> Result<u64> {
 
 pub fn set_checked(c: &Connection, chain: u64, to: u64) -> Result<()> {
     c.execute("UPDATE checked SET to_block = ? WHERE chain_id = ?", params![to as i64, chain as i64])?;
+    Ok(())
+}
+
+/// Log calls the comparison made to a standby upstream on `day` (days since 1970, UTC).
+pub fn spent(c: &Connection, chain: u64, host: &str, day: i64) -> Result<u64> {
+    Ok(c.query_row(
+        "SELECT calls FROM spent WHERE chain_id = ? AND host = ? AND day = ?",
+        params![chain as i64, host, day],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()?
+    .unwrap_or(0) as u64)
+}
+
+/// Add to that count; a new day starts it over.
+pub fn add_spent(c: &Connection, chain: u64, host: &str, day: i64, calls: u64) -> Result<()> {
+    c.execute(
+        "INSERT INTO spent (chain_id, host, day, calls) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (chain_id, host) DO UPDATE SET calls = CASE WHEN day = ?3 THEN calls + ?4 ELSE ?4 END, day = ?3",
+        params![chain as i64, host, day, calls as i64],
+    )?;
     Ok(())
 }
 
