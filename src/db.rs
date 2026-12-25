@@ -5,12 +5,13 @@
 
 use anyhow::{Context, Result};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 use crate::log::{Filter, Log};
-use crate::upstream::Keys;
+use crate::upstream::{Keys, TallyKey};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS chain (
@@ -89,6 +90,40 @@ CREATE TABLE IF NOT EXISTS spent (
   day         INTEGER NOT NULL,
   calls       INTEGER NOT NULL,
   PRIMARY KEY (chain_id, host)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS calls (
+  chain_id    INTEGER NOT NULL,
+  day         INTEGER NOT NULL,
+  upstream    TEXT    NOT NULL,
+  purpose     TEXT    NOT NULL,
+  method      TEXT    NOT NULL,
+  calls       INTEGER NOT NULL,
+  limited     INTEGER NOT NULL,
+  PRIMARY KEY (chain_id, day, upstream, purpose, method)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sample (
+  chain_id    INTEGER NOT NULL,
+  at          INTEGER NOT NULL,
+  n           INTEGER NOT NULL,
+  bad         INTEGER NOT NULL,
+  late        INTEGER NOT NULL,
+  worst       INTEGER NOT NULL,
+  PRIMARY KEY (chain_id, at)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS served (
+  chain_id    INTEGER NOT NULL,
+  at          INTEGER NOT NULL,
+  held        INTEGER NOT NULL,
+  forwarded   INTEGER NOT NULL,
+  refused     INTEGER NOT NULL,
+  failed      INTEGER NOT NULL,
+  PRIMARY KEY (chain_id, at)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS speed (
+  at          INTEGER NOT NULL,
+  slot        INTEGER NOT NULL,
+  n           INTEGER NOT NULL,
+  PRIMARY KEY (at, slot)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS audit (at INTEGER, chain_id INTEGER, kind TEXT, detail TEXT);
 "#;
@@ -269,6 +304,196 @@ pub fn add_spent(c: &Connection, chain: u64, host: &str, day: i64, calls: u64) -
         params![chain as i64, host, day, calls as i64],
     )?;
     Ok(())
+}
+
+/// Days of upstream call counts kept.
+const CALL_DAYS: i64 = 30;
+
+/// Add counted upstream calls to `day` (days since 1970, UTC), and drop days long past.
+pub fn add_calls(c: &Connection, chain: u64, day: i64, calls: &BTreeMap<TallyKey, (u64, u64)>) -> Result<()> {
+    let mut st = c.prepare_cached(
+        "INSERT INTO calls (chain_id, day, upstream, purpose, method, calls, limited) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT DO UPDATE SET calls = calls + ?6, limited = limited + ?7",
+    )?;
+    for ((upstream, purpose, method), (n, limited)) in calls {
+        st.execute(params![chain as i64, day, upstream, purpose, method, *n as i64, *limited as i64])?;
+    }
+    c.execute("DELETE FROM calls WHERE chain_id = ? AND day <= ?", params![chain as i64, day - CALL_DAYS])?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct CallRow {
+    pub chain: u64,
+    /// Midnight UTC of the day, Unix seconds.
+    pub day: i64,
+    pub upstream: String,
+    pub purpose: String,
+    pub method: String,
+    pub calls: u64,
+    pub limited: u64,
+}
+
+/// The counts from `since` (days since 1970, UTC) on, the latest day and the largest first.
+pub fn load_calls(c: &Connection, since: i64) -> Result<Vec<CallRow>> {
+    let mut st = c.prepare("SELECT chain_id, day, upstream, purpose, method, calls, limited FROM calls WHERE day >= ? ORDER BY day DESC, calls DESC")?;
+    let rows = st.query_map([since], |r| {
+        Ok(CallRow {
+            chain: r.get::<_, i64>(0)? as u64,
+            day: r.get::<_, i64>(1)? * 86_400,
+            upstream: r.get(2)?,
+            purpose: r.get(3)?,
+            method: r.get(4)?,
+            calls: r.get::<_, i64>(5)? as u64,
+            limited: r.get::<_, i64>(6)? as u64,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Days the health samples and the query counts are kept.
+const RECORD_DAYS: i64 = 90;
+
+/// A chain's health over the five minutes from `at`: how many times it was looked at, how
+/// often it had stopped or lagged past the alarm (`bad`) or was behind at all (`late`), and
+/// the most seconds it was behind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sample {
+    pub n: u64,
+    pub bad: u64,
+    pub late: u64,
+    pub worst: u64,
+}
+
+/// Log queries of one hour: answered from the index, forwarded, refused as outside what the
+/// service serves, or failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Served {
+    pub held: u64,
+    pub forwarded: u64,
+    pub refused: u64,
+    pub failed: u64,
+}
+
+pub fn add_samples(c: &Connection, rows: &BTreeMap<(u64, i64), Sample>) -> Result<()> {
+    let mut st = c.prepare_cached(
+        "INSERT INTO sample (chain_id, at, n, bad, late, worst) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT DO UPDATE SET n = n + ?3, bad = bad + ?4, late = late + ?5, worst = max(worst, ?6)",
+    )?;
+    for ((chain, at), s) in rows {
+        st.execute(params![*chain as i64, at, s.n as i64, s.bad as i64, s.late as i64, s.worst as i64])?;
+    }
+    c.execute("DELETE FROM sample WHERE at < ?", [now() - RECORD_DAYS * 86_400])?;
+    Ok(())
+}
+
+pub fn load_samples(c: &Connection, since: i64) -> Result<Vec<(u64, i64, Sample)>> {
+    let mut st = c.prepare("SELECT chain_id, at, n, bad, late, worst FROM sample WHERE at >= ? ORDER BY chain_id, at")?;
+    let rows = st.query_map([since], |r| {
+        let n = |i| r.get::<_, i64>(i).map(|x| x as u64);
+        Ok((
+            n(0)?,
+            r.get(1)?,
+            Sample {
+                n: n(2)?,
+                bad: n(3)?,
+                late: n(4)?,
+                worst: n(5)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn add_served(c: &Connection, rows: &BTreeMap<(u64, i64), Served>, speed: &BTreeMap<(i64, u32), u64>) -> Result<()> {
+    let mut st = c.prepare_cached(
+        "INSERT INTO served (chain_id, at, held, forwarded, refused, failed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT DO UPDATE SET held = held + ?3, forwarded = forwarded + ?4, refused = refused + ?5, failed = failed + ?6",
+    )?;
+    for ((chain, at), s) in rows {
+        st.execute(params![*chain as i64, at, s.held as i64, s.forwarded as i64, s.refused as i64, s.failed as i64])?;
+    }
+    let mut st = c.prepare_cached("INSERT INTO speed (at, slot, n) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET n = n + ?3")?;
+    for ((at, slot), n) in speed {
+        st.execute(params![at, slot, *n as i64])?;
+    }
+    let old = now() - RECORD_DAYS * 86_400;
+    c.execute("DELETE FROM served WHERE at < ?", [old])?;
+    c.execute("DELETE FROM speed WHERE at < ?", [old])?;
+    Ok(())
+}
+
+/// Counts per hour over all chains, and how many answers fell in each speed slot.
+pub fn load_served(c: &Connection, since: i64) -> Result<(BTreeMap<i64, Served>, BTreeMap<u32, u64>)> {
+    let mut st = c.prepare("SELECT at, sum(held), sum(forwarded), sum(refused), sum(failed) FROM served WHERE at >= ? GROUP BY at")?;
+    let hours = st.query_map([since], |r| {
+        let n = |i| r.get::<_, i64>(i).map(|x| x as u64);
+        Ok((
+            r.get(0)?,
+            Served {
+                held: n(1)?,
+                forwarded: n(2)?,
+                refused: n(3)?,
+                failed: n(4)?,
+            },
+        ))
+    })?;
+    let hours = hours.collect::<rusqlite::Result<_>>()?;
+    let mut st = c.prepare("SELECT slot, sum(n) FROM speed WHERE at >= ? GROUP BY slot")?;
+    let slots = st.query_map([since], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+    let slots = slots.collect::<rusqlite::Result<_>>()?;
+    Ok((hours, slots))
+}
+
+/// Stretches of blocks counted for each slice of time, so that a slice's edge falls within one
+/// of many rather than cutting one of a few.
+const FINE: u64 = 50;
+
+/// How many stored logs fall in each of `slices` slices of `secs` seconds from `from`. The logs
+/// are counted by stretches of blocks, which the smallest index alone answers, and a stretch
+/// belongs to the slice its middle block was made in: blocks come faster at one time than another.
+pub fn logs_over_time(c: &Connection, chain: u64, blocks: (u64, u64), from: u64, secs: u64, slices: usize) -> Result<Vec<u64>> {
+    let (start, head) = blocks;
+    let mut time_at = c.prepare("SELECT block_ts FROM log WHERE chain_id = ? AND block_num >= ? AND block_ts IS NOT NULL ORDER BY block_num LIMIT 1")?;
+    // The first block of each later slice, by halving.
+    let mut cuts = Vec::with_capacity(slices);
+    let mut low = start;
+    for i in 1..slices as u64 {
+        let (mut a, mut b) = (low, head + 1);
+        while a < b {
+            let mid = a + (b - a) / 2;
+            let t: Option<i64> = time_at.query_row(params![chain as i64, mid as i64], |r| r.get(0)).optional()?;
+            if t.map_or(true, |t| t as u64 >= from + i * secs) {
+                b = mid;
+            } else {
+                a = mid + 1;
+            }
+        }
+        cuts.push(a);
+        low = a;
+    }
+    let width = (head - start) / (slices as u64 * FINE) + 1;
+    let mut out = vec![0; slices];
+    let mut st =
+        c.prepare("SELECT (block_num - ?2) / ?3, count(*) FROM log INDEXED BY log_a WHERE chain_id = ?1 AND block_num BETWEEN ?2 AND ?4 GROUP BY 1")?;
+    let rows = st.query_map(params![chain as i64, start as i64, width as i64, head as i64], |r| {
+        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+    })?;
+    for r in rows {
+        let (at, n) = r?;
+        let middle = start + at * width + width / 2;
+        out[cuts.partition_point(|cut| *cut <= middle)] += n;
+    }
+    Ok(out)
+}
+
+/// Block times of the first and the last stored log.
+pub fn log_ends(c: &Connection, chain: u64) -> Result<Option<(u64, u64)>> {
+    let one = |order: &str| -> Result<Option<i64>> {
+        let sql = format!("SELECT block_ts FROM log WHERE chain_id = ? AND block_ts IS NOT NULL ORDER BY block_num {order}, log_index {order} LIMIT 1");
+        Ok(c.query_row(&sql, [chain as i64], |r| r.get(0)).optional()?)
+    };
+    Ok(one("ASC")?.zip(one("DESC")?).map(|(a, b)| (a as u64, b as u64)))
 }
 
 pub fn insert_chain(c: &Connection, chain: u64, row: &ChainRow) -> Result<()> {
@@ -739,6 +964,34 @@ mod tests {
 
     fn rand_suffix() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+    }
+
+    #[tokio::test]
+    async fn logs_are_counted_by_time_whatever_the_pace_of_blocks() {
+        let (s, dir) = store();
+        // Blocks 1..=100 come every 10 s, then blocks 101..=1100 every second: a log in each.
+        let time = |b: u64| if b <= 100 { b * 10 } else { 1000 + (b - 100) };
+        let logs: Vec<Log> = (1..=1100u64)
+            .map(|b| Log {
+                block_num: b,
+                log_index: 0,
+                block_hash: [1; 32],
+                block_ts: (b % 7 != 0).then(|| time(b)),
+                tx_hash: [2; 32],
+                tx_index: 0,
+                address: [3; 20],
+                topics: vec![],
+                data: vec![],
+            })
+            .collect();
+        s.write(move |c| insert_logs(c, 1, &logs)).await.unwrap();
+        let (ends, slices) = s.read(|c| Ok((log_ends(c, 1)?, logs_over_time(c, 1, (1, 1100), 10, 498, 4)?))).await.unwrap();
+        assert_eq!(ends, Some((10, 2000)));
+        assert_eq!(slices.iter().sum::<u64>(), 1100);
+        for (got, want) in slices.iter().zip([50, 57, 497, 496]) {
+            assert!(got.abs_diff(want) <= 8, "{slices:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

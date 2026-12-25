@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>日志索引 · Galeed</title>
+<meta name="description" content="Galeed 日志索引的运行状态、连接地址与收录范围。">
+<meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141312" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cg fill='%239a6942'%3E%3Crect x='4' y='18' width='4' height='9' rx='1'/%3E%3Crect x='11' y='11' width='4' height='16' rx='1'/%3E%3Crect x='18' y='15' width='4' height='12' rx='1'/%3E%3Crect x='25' y='5' width='4' height='22' rx='1'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="preload" href="mono-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<header class="top"><div class="wrap top-in">
+  <a class="wm" data-home href="https://galeed.xyz/">Galeed</a><span class="sub" data-t="title"></span>
+  <nav>
+    <a href="#connect" data-t="connect"></a>
+    <a href="#scope" data-t="scope"></a>
+    <a href="https://github.com/kaptonia/galeed-logs" data-t="source"></a>
+    <button id="lang" type="button"></button>
+  </nav>
+</div></header>
+
+<main class="wrap">
+  <section class="head">
+    <div>
+      <h1><span class="lamp" id="lamp"></span><span id="state" role="status"></span></h1>
+      <p id="state-sub"></p>
+    </div>
+    <dl class="figs" id="figs"></dl>
+  </section>
+
+  <section class="panel" aria-labelledby="h-chains">
+    <h2 id="h-chains" class="vh" data-t="chains"></h2>
+    <div class="cols" aria-hidden="true"><span data-t="chain"></span><span class="ax"><span data-t="since"></span><b data-t="strata"></b><span data-t="till"></span></span><span data-t="head"></span><span data-t="logs"></span><i></i></div>
+    <div id="chains"></div>
+  </section>
+
+  <div class="two">
+    <section aria-labelledby="h-up">
+      <div class="sh"><h2 id="h-up" data-t="record"></h2><div class="seg" id="range" role="group"></div></div>
+      <div id="record"></div>
+      <div id="outages"></div>
+    </section>
+    <section aria-labelledby="h-q">
+      <div class="sh"><h2 id="h-q" data-t="queries"></h2><span class="note" data-t="day24"></span></div>
+      <div id="queries"></div>
+    </section>
+  </div>
+
+  <section id="connect" class="connect" aria-labelledby="h-c">
+    <div class="sh"><h2 id="h-c" data-t="connect"></h2><div class="seg" id="pick" role="group"></div></div>
+    <div class="addr"><code id="url"></code><button class="btn" id="copy-url" type="button"></button></div>
+    <div class="how">
+      <div class="code">
+        <div class="tabs" id="tabs" role="group"></div>
+        <pre tabindex="0"><code id="snippet"></code></pre>
+        <button class="copy" id="copy-code" type="button"></button>
+      </div>
+      <dl class="facts" id="facts"></dl>
+    </div>
+  </section>
+
+  <section class="check" aria-labelledby="h-k">
+    <div class="sh"><h2 id="h-k" data-t="check"></h2></div>
+    <form id="check" novalidate>
+      <input id="addr" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="42" placeholder="0x…">
+      <button class="btn" type="submit" data-t="checkBtn"></button>
+    </form>
+    <div id="found" aria-live="polite"></div>
+  </section>
+
+  <section id="scope" aria-labelledby="h-s">
+    <div class="sh"><h2 id="h-s" data-t="scope"></h2><div class="seg" id="pick2" role="group"></div></div>
+    <div id="contracts"></div>
+    <div id="events"></div>
+  </section>
+</main>
+
+<footer><div class="wrap foot"><span id="ver"></span><a data-home href="https://galeed.xyz/">galeed.xyz</a><a href="https://github.com/kaptonia/galeed-logs" data-t="own"></a><span data-t="mit"></span></div></footer>
+<div id="tip" role="tooltip" hidden></div>
+<noscript><p class="wrap">This page needs JavaScript. Raw data: <a href="health">/health</a>, <a href="status">/status</a></p></noscript>
+<script src="page.js" defer></script>
+</body>
+</html>

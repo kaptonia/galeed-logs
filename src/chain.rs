@@ -12,7 +12,7 @@ use crate::config::{Birth, ChainConfig, ChainRules, Class, Mention};
 use crate::db::{self, ChainRow, Store};
 use crate::hex;
 use crate::log::{Filter, Log};
-use crate::upstream::{fetch_prefix, fetch_range, first_ok, Client, Header, Keys, Upstream, UpstreamSet, BULK, QUICK};
+use crate::upstream::{fetch_prefix, fetch_range, first_ok, Client, Header, Keys, Purpose, Rest, Standby, Tally, Upstream, UpstreamSet, BULK, QUICK};
 
 /// Largest span the backfiller reads at once. What it read before a failure is kept.
 const COMMIT_SPAN: u64 = 50_000;
@@ -21,6 +21,15 @@ const COMMIT_SPAN: u64 = 50_000;
 /// signatures read to the same block, so catching up goes in steps small enough that a rate
 /// limit costs one step, not the whole stretch.
 const FOLLOW_SPAN: u64 = 1_000;
+
+/// While every regular upstream rests after a rate limit, the follower turns to a standby one
+/// this often at most. A round takes in every block since the last, so nothing is missed; what
+/// it costs depends on time alone. Without a standby one it tries the regular upstream due
+/// first this often.
+const STANDBY_EVERY: Duration = Duration::from_secs(3);
+const RESTING_EVERY: Duration = Duration::from_secs(1);
+/// How often the counted upstream calls are stored.
+const TALLY_EVERY: Duration = Duration::from_secs(60);
 
 /// Largest span compared with another upstream at once.
 const RECONCILE_SPAN: u64 = 5_000;
@@ -33,6 +42,8 @@ const RECONCILE_RETRY: Duration = Duration::from_secs(600);
 /// Refusals in a row by a standby upstream that end a pass. Its free quota has a small
 /// per-second share, and a moment later it answers again.
 const STANDBY_REFUSALS: u32 = 3;
+/// A standby upstream resting longer than this has no quota left and is not asked at all.
+const LONG_REST: Duration = Duration::from_secs(60);
 /// Contracts whose code is read under one hold of the follower, and the wait before asking
 /// again for the ones no upstream answered.
 const ADOPT_BATCH: usize = 10;
@@ -248,6 +259,8 @@ pub struct Chain {
     pub main: UpstreamSet,
     pub archive: UpstreamSet,
     pub forward: UpstreamSet,
+    /// Upstream calls counted since they were last stored.
+    tally: Arc<Tally>,
     pub status: Mutex<Status>,
     pub poll: Duration,
     lock: tokio::sync::Mutex<()>,
@@ -298,14 +311,24 @@ impl Asked {
     }
 }
 
-fn set_of(list: &[crate::config::UpstreamConfig]) -> Result<UpstreamSet> {
+/// The rests of a chain's upstreams, by URL.
+type Rests = HashMap<String, Arc<Rest>>;
+
+fn set_of(list: &[crate::config::UpstreamConfig], rests: &mut Rests, tally: &Arc<Tally>) -> Result<UpstreamSet> {
     let mut v = Vec::new();
+    let mut hosts: HashMap<String, u32> = HashMap::new();
     for u in list {
-        v.push(Arc::new(
-            Upstream::new(u.url()?, u.max_blocks())
-                .standby(u.standby())
-                .reconcile_calls(u.reconcile_calls()),
-        ));
+        let url = u.url()?;
+        let rest = rests.entry(url.clone()).or_default().clone();
+        let up = Upstream::new(url, u.max_blocks());
+        let n = hosts.entry(up.host.clone()).or_default();
+        *n += 1;
+        let label = if *n == 1 { up.host.clone() } else { format!("{} #{n}", up.host) };
+        v.push(Arc::new(up.standby(u.standby()).reconcile_calls(u.reconcile_calls()).shared(
+            label,
+            rest,
+            tally.clone(),
+        )));
     }
     Ok(UpstreamSet::new(v))
 }
@@ -326,16 +349,18 @@ fn default_poll_ms(id: u64) -> u64 {
 
 impl Chain {
     pub async fn open(cfg: &ChainConfig, rules: ChainRules, store: Arc<Store>, client: Client, alarms: Arc<Alarms>) -> Result<Arc<Chain>> {
-        let main = set_of(&cfg.upstreams)?;
+        let mut rests = Rests::new();
+        let tally = Arc::new(Tally::default());
+        let main = set_of(&cfg.upstreams, &mut rests, &tally)?;
         let archive = if cfg.archive.is_empty() {
-            set_of(&cfg.upstreams)?
+            set_of(&cfg.upstreams, &mut rests, &tally)?
         } else {
-            set_of(&cfg.archive)?
+            set_of(&cfg.archive, &mut rests, &tally)?
         };
         let forward = if cfg.forward.is_empty() {
-            set_of(&cfg.upstreams)?
+            set_of(&cfg.upstreams, &mut rests, &tally)?
         } else {
-            set_of(&cfg.forward)?
+            set_of(&cfg.forward, &mut rests, &tally)?
         };
         let poll = Duration::from_millis(cfg.poll_ms.unwrap_or(default_poll_ms(cfg.id)));
         let chain = Arc::new(Chain {
@@ -345,6 +370,7 @@ impl Chain {
             main,
             archive,
             forward,
+            tally,
             status: Mutex::new(Status::default()),
             poll,
             lock: tokio::sync::Mutex::new(()),
@@ -533,28 +559,27 @@ impl Chain {
 
     pub async fn follow(self: Arc<Self>) {
         let mut lane = Instant::now();
+        let mut counted = Instant::now();
+        let mut on_standby: Option<Instant> = None;
         while !self.stopped() {
-            let again = {
-                let _g = self.lock.lock().await;
-                if self.status.lock().unwrap().halted.is_some() {
-                    false
-                } else {
-                    match self.round().await {
-                        Ok(again) => again,
-                        Err(e) => {
-                            tracing::warn!(chain = self.id, "follow: {e}");
-                            self.status.lock().unwrap().last_error = Some(e);
-                            false
-                        }
-                    }
-                }
-            };
-            self.maybe_update_final().await;
+            // Between two rounds on a standby upstream the regular ones alone are asked.
+            let hold = on_standby.is_some_and(|t| t.elapsed() < STANDBY_EVERY);
+            let purpose = Purpose::new("follow").standby(if hold { Standby::No } else { Standby::Yes }).patient();
+            let used = purpose.used_standby.clone();
+            let asked = Instant::now();
+            let again = purpose.run(self.follow_once(hold)).await;
+            if used.load(Ordering::Relaxed) {
+                on_standby = Some(asked);
+            }
             if lane.elapsed() >= MENTION_EVERY {
                 lane = Instant::now();
                 if let Err(e) = self.mention_lane().await {
                     tracing::warn!(chain = self.id, "mentions: {e}");
                 }
+            }
+            if counted.elapsed() >= TALLY_EVERY {
+                counted = Instant::now();
+                self.store_tally().await;
             }
             if !again {
                 tokio::select! {
@@ -562,6 +587,66 @@ impl Chain {
                     _ = self.wake_follow.notified() => {}
                 }
             }
+            while !self.stopped() {
+                let wait = self.round_in(asked, on_standby);
+                if wait.is_zero() {
+                    break;
+                }
+                // A look now and then: a rest ends early when the node answers someone else.
+                tokio::time::sleep(wait.min(Duration::from_millis(250))).await;
+            }
+        }
+        self.store_tally().await;
+    }
+
+    /// One round and the check of the finalized block. Returns true when more blocks are
+    /// waiting. With `hold` a standby upstream is due in a moment, and a failure until then is
+    /// no news.
+    async fn follow_once(self: &Arc<Self>, hold: bool) -> bool {
+        let again = {
+            let _g = self.lock.lock().await;
+            if self.status.lock().unwrap().halted.is_some() {
+                false
+            } else {
+                match self.round().await {
+                    Ok(again) => again,
+                    Err(e) if hold && self.main.standby_ready() => {
+                        tracing::debug!(chain = self.id, "follow: {e}");
+                        false
+                    }
+                    Err(e) => {
+                        tracing::warn!(chain = self.id, "follow: {e}");
+                        self.status.lock().unwrap().last_error = Some(e);
+                        false
+                    }
+                }
+            }
+        };
+        self.maybe_update_final().await;
+        again
+    }
+
+    /// How long the next follower round has to wait while the regular upstreams rest, the last
+    /// round having begun at `last` and the last one on a standby upstream at `on_standby`.
+    /// Zero when a regular upstream may be asked.
+    fn round_in(&self, last: Instant, on_standby: Option<Instant>) -> Duration {
+        let regular = self.main.regular_in();
+        let due = if self.main.standby_ready() {
+            on_standby.map(|t| STANDBY_EVERY.saturating_sub(t.elapsed())).unwrap_or_default()
+        } else {
+            RESTING_EVERY.saturating_sub(last.elapsed())
+        };
+        regular.min(due)
+    }
+
+    /// Add the calls counted since the last time to the day's count.
+    async fn store_tally(&self) {
+        let (id, day, calls) = (self.id, db::now() / 86_400, self.tally.take());
+        if calls.is_empty() {
+            return;
+        }
+        if let Err(e) = self.store.write(move |c| db::add_calls(c, id, day, &calls)).await {
+            tracing::warn!(chain = id, "counting calls: {e}");
         }
     }
 
@@ -623,13 +708,14 @@ impl Chain {
         }
     }
 
-    /// Every following upstream's newest block, asked at once; None where it did not answer.
+    /// Every following upstream's newest block, asked at once; None where it did not answer or
+    /// rests after a rate limit.
     async fn upstream_heads(self: &Arc<Self>) -> Vec<Option<u64>> {
         let mut asks = tokio::task::JoinSet::new();
-        for (i, u) in self.main.list.iter().enumerate().filter(|(_, u)| !u.standby) {
+        for (i, u) in self.main.list.iter().enumerate().filter(|(_, u)| !u.standby && u.rest.left().is_none()) {
             let u = u.clone();
             let client = self.client.clone();
-            asks.spawn(async move { (i, client.block_number(&u).await.ok()) });
+            asks.spawn(Purpose::new("heads").run(async move { (i, client.block_number(&u).await.ok()) }));
         }
         let mut now: Vec<Option<u64>> = vec![None; self.main.list.len()];
         while let Some(Ok((i, h))) = asks.join_next().await {
@@ -711,7 +797,7 @@ impl Chain {
             c.head_hash = end_header.hash;
             c.head_time = end_header.time;
         }
-        self.promote(&logs).await;
+        Purpose::new("code").run(self.promote(&logs)).await;
         self.end_mentions(&logs).await;
         self.status.lock().unwrap().last_error = None;
         Ok(end < latest.number)
@@ -792,7 +878,7 @@ impl Chain {
         while !self.stopped() {
             if self.unread.load(Ordering::Relaxed) && Instant::now() >= adopt_at {
                 adopt_at = Instant::now() + ADOPT_RETRY;
-                if let Err(e) = self.adopt().await {
+                if let Err(e) = Purpose::new("code").run(self.adopt()).await {
                     tracing::warn!(chain = self.id, "adopt: {e}");
                 }
             }
@@ -856,7 +942,11 @@ impl Chain {
 
     /// Read a stretch and keep whatever was read, also when the upstreams stop half way.
     async fn backfill_read(self: &Arc<Self>, keys: Keys, from: u64, to: u64) -> Result<(), String> {
-        let r = fetch_prefix(&self.client, &self.main, &keys, from, to, BULK).await;
+        // A long stretch can wait for the regular upstreams to rest; a short one is a contract
+        // just deployed.
+        let standby = if to - from < FOLLOW_SPAN { Standby::Yes } else { Standby::UnlessResting };
+        let read = fetch_prefix(&self.client, &self.main, &keys, from, to, BULK);
+        let r = Purpose::new("backfill").standby(standby).patient().run(read).await;
         if r.next > from {
             self.commit_backfill(r.logs, keys, r.next - 1).await?;
         }
@@ -900,7 +990,7 @@ impl Chain {
                 }
             }
         }
-        self.promote(&logs).await;
+        Purpose::new("code").run(self.promote(&logs)).await;
         self.end_mentions(&logs).await;
         Ok(())
     }
@@ -1222,7 +1312,7 @@ impl Chain {
             let mut reads = tokio::task::JoinSet::new();
             for a in batch {
                 let (me, a) = (self.clone(), *a);
-                reads.spawn(async move { (a, me.code_now(&a).await) });
+                reads.spawn(Purpose::new("code").run(async move { (a, me.code_now(&a).await) }));
             }
             while let Some(r) = reads.join_next().await {
                 let Ok((a, Some(code))) = r else { continue };
@@ -1267,7 +1357,7 @@ impl Chain {
         for i in self.main.order() {
             let u = &self.main.list[i];
             if u.standby {
-                break;
+                continue;
             }
             match self.client.code_quick(u, a).await {
                 Ok(c) if !c.is_empty() => return Some(c),
@@ -1334,7 +1424,9 @@ impl Chain {
             (c.head, jobs)
         };
         for (keys, from) in jobs {
-            let logs = fetch_range(&self.client, &self.main, &keys, from, head, BULK).await?;
+            let logs = Purpose::new("mentions")
+                .run(fetch_range(&self.client, &self.main, &keys, from, head, BULK))
+                .await?;
             self.commit_backfill(logs, keys, head).await?;
         }
         Ok(())
@@ -1394,7 +1486,7 @@ impl Chain {
                 return;
             }
             let before = self.checked.load(Ordering::Relaxed);
-            let done = self.reconcile_pass(RECONCILE_PAUSE).await;
+            let done = Purpose::new("compare").run(self.reconcile_pass(RECONCILE_PAUSE)).await;
             let now = self.checked.load(Ordering::Relaxed);
             if done.is_ok() || now > before {
                 advanced = Instant::now();
@@ -1448,6 +1540,7 @@ impl Chain {
             let mut errors = Vec::new();
             let mut found = None;
             let mut again = false;
+            let mut resting: Option<Duration> = None;
             for i in others {
                 if let Some(e) = refused.get(&i) {
                     errors.push(e.clone());
@@ -1456,6 +1549,14 @@ impl Chain {
                 let u = &list[i];
                 if u.standby && self.spent_today(u).await? >= u.reconcile_calls {
                     errors.push(format!("{}: the {} calls allowed for today are spent", u.host, u.reconcile_calls));
+                    continue;
+                }
+                // The follower met this one's limit. Asking again would only prolong it.
+                if let Some(left) = u.rest.left().filter(|l| !u.standby || *l > LONG_REST) {
+                    if !u.standby {
+                        resting = Some(resting.map_or(left, |r| r.min(left)));
+                    }
+                    errors.push(format!("{} rests after a refusal", u.host));
                     continue;
                 }
                 let to = fin.min(from + span.min(u.width()) - 1);
@@ -1475,6 +1576,10 @@ impl Chain {
                 }
             }
             let Some((c, to)) = found else {
+                if let Some(left) = resting.filter(|_| !again) {
+                    tokio::time::sleep(left.max(pause)).await;
+                    continue;
+                }
                 stumbles += 1;
                 if again && stumbles < STANDBY_REFUSALS {
                     tokio::time::sleep(pause * 5).await;
@@ -2334,6 +2439,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found, 1);
+    }
+
+    /// Rows of the calls table for the chain under `purpose`: (upstream, method, calls, limited).
+    async fn counted(c: &Arc<Chain>, purpose: &'static str) -> Vec<(String, String, u64, u64)> {
+        c.store_tally().await;
+        let rows = c.store.read(|x| db::load_calls(x, 0)).await.unwrap();
+        rows.into_iter()
+            .filter(|r| r.purpose == purpose)
+            .map(|r| (r.upstream, r.method, r.calls, r.limited))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_follower_turns_to_a_standby_upstream_now_and_then_while_the_others_rest() {
+        let (a, main) = node(1_000, 1_000).await;
+        let (k, keyed) = node(1_000, 1_000).await;
+        let c = chain_at("paced", 1_001, vec![main, standby(keyed, 0)]).await;
+        while c.backfill_step().await.unwrap() {}
+        a.budget.store(0, Ordering::Relaxed);
+        let asked = a.calls.load(Ordering::Relaxed);
+        for x in [&a, &k] {
+            x.latest.store(1_010, Ordering::Relaxed);
+        }
+        let run = tokio::spawn(c.clone().follow());
+        // New blocks all the while, and a query waiting for the head ten times a second.
+        for i in 0..40u64 {
+            for x in [&a, &k] {
+                x.latest.store(1_010 + i, Ordering::Relaxed);
+            }
+            c.wake_follow.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Four seconds: a round at the start and one three seconds later, two log calls each.
+        assert_eq!(k.calls.load(Ordering::Relaxed), 4);
+        assert!(c.cov.read().unwrap().head >= 1_030, "{}", c.cov.read().unwrap().head);
+        // The node that refused was asked once and left alone.
+        assert_eq!(a.calls.load(Ordering::Relaxed), asked + 1);
+        // Once its rest is over it is followed again and the standby one is not asked.
+        a.budget.store(i64::MAX, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let spent = k.calls.load(Ordering::Relaxed);
+        for x in [&a, &k] {
+            x.latest.store(1_100, Ordering::Relaxed);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(c.cov.read().unwrap().head, 1_100);
+        assert_eq!(k.calls.load(Ordering::Relaxed), spent);
+        c.stop();
+        run.await.unwrap();
+        assert_eq!(held(&c).await, 1);
+        let logs: Vec<_> = counted(&c, "follow").await.into_iter().filter(|r| r.1 == "eth_getLogs").collect();
+        let mine = |l: &str| logs.iter().find(|r| r.0 == l).map(|r| (r.2, r.3)).unwrap();
+        assert_eq!(mine("127.0.0.1 #2"), (spent, 0), "{logs:?}");
+        assert_eq!(mine("127.0.0.1").1, 1, "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn with_every_upstream_resting_the_one_due_first_is_tried_each_second() {
+        let (a, one) = node(1_000, 1_000).await;
+        let (b, two) = node(1_000, 1_000).await;
+        let c = chain_at("resting", 1_001, vec![one, two]).await;
+        while c.backfill_step().await.unwrap() {}
+        let asked = a.calls.load(Ordering::Relaxed) + b.calls.load(Ordering::Relaxed);
+        for x in [&a, &b] {
+            x.budget.store(0, Ordering::Relaxed);
+            x.latest.store(1_010, Ordering::Relaxed);
+        }
+        let run = tokio::spawn(c.clone().follow());
+        for _ in 0..25 {
+            c.wake_follow.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Both in the first round, then one a second.
+        let now = a.calls.load(Ordering::Relaxed) + b.calls.load(Ordering::Relaxed);
+        assert!((asked + 3..=asked + 5).contains(&now), "{}", now - asked);
+        // The head moves within about a second of the first answer.
+        for x in [&a, &b] {
+            x.budget.store(i64::MAX, Ordering::Relaxed);
+        }
+        tokio::time::sleep(Duration::from_millis(1_400)).await;
+        assert_eq!(c.cov.read().unwrap().head, 1_010);
+        c.stop();
+        run.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_long_backfill_leaves_the_standby_upstream_alone_while_the_others_rest() {
+        let (a, main) = node(33_000, 1_000).await;
+        let (k, keyed) = node(33_000, 1_000).await;
+        let c = chain_at("bulk", 1_001, vec![main, standby(keyed, 0)]).await;
+        a.budget.store(10, Ordering::Relaxed);
+        while !matches!(c.backfill_step().await, Ok(false) | Err(_)) {}
+        // The one call that met the limit moved on; the rest of the stretch waits.
+        assert_eq!(k.calls.load(Ordering::Relaxed), 1);
+        assert!(held(&c).await < 320);
+        a.budget.store(i64::MAX, Ordering::Relaxed);
+        while c.backfill_step().await.unwrap() {}
+        assert_eq!(held(&c).await, 320);
+        assert_eq!(k.calls.load(Ordering::Relaxed), 1);
     }
 
     fn log_of(address: [u8; 20], signature: &str, block: u64) -> Log {

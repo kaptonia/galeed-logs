@@ -624,6 +624,11 @@ mod tests {
         assert_eq!(inst.events.len(), 23);
         assert!(inst.events.iter().all(|t| r.events.iter().any(|e| e.topic0 == *t)));
         assert!(r.classes.iter().find(|c| c.name == "company").unwrap().events.is_empty());
+        // Payments out of the public splits, on every chain.
+        assert!(all.values().all(|r| r
+            .events
+            .iter()
+            .any(|e| { hex::encode(&e.topic0) == "0x9def4e2802183d68ce90a6a226a2962b59298616c27165f12c4fbc5c84cdd778" })));
         // A chain the rules do not name: no start of its own, the chain's start block applies.
         assert_eq!(m(42161)[0].since, None);
         let five = [

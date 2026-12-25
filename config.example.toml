@@ -29,8 +29,8 @@ rules = "builtin"
 # (default 10000); the service narrows on its own when a node refuses, so a rough value is fine.
 # The public nodes below answer without a key and were checked to accept both address and
 # signature-only log queries. An upstream marked standby = true (a keyed node with a small free
-# quota, say) is asked only in a round where all the others failed, and is never checked for its
-# head or kept as the current upstream:
+# quota, say) is asked only in a round where all the others failed or rest after a rate limit,
+# every 3 seconds at most, and is never checked for its head or kept as the current upstream:
 #   { url = "env:BASE_KEYED_URL", max_blocks = 1000, standby = true, reconcile_calls = 5000 },
 # reconcile_calls lets the 6-hourly comparison go on with a standby upstream once every other
 # node refused, for at most that many eth_getLogs a UTC day; without it the comparison never

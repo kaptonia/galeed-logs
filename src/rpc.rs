@@ -1,8 +1,9 @@
 //! The public JSON-RPC interface, /health, and the loopback admin interface.
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Path, Query, Request as HttpRequest, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::{from_fn, Next as Inner};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,7 +18,8 @@ use crate::chain::Chain;
 use crate::db::{self, QueryOut, Store};
 use crate::hex;
 use crate::log::{BlockRef, Filter, Request};
-use crate::upstream::{after_error, Client, Next};
+use crate::status::{self, Board, Route};
+use crate::upstream::{after_error, Client, Next, Purpose};
 
 /// Widest span forwarded for logs outside the index.
 pub const FORWARD_SPAN: u64 = 200_000;
@@ -37,15 +39,39 @@ pub struct App {
     pub backup: Option<Arc<crate::backup::Backup>>,
     /// Path name -> chain id.
     pub names: BTreeMap<String, u64>,
+    pub board: Board,
 }
 
 pub fn public_router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/", get(status::page))
+        .route("/page.css", get(status::css))
+        .route("/page.js", get(status::js))
+        .route("/mono-bold.woff2", get(status::font))
+        .route("/status", get(|State(app): State<Arc<App>>| status::status(app)))
         .route("/health", get(health))
         .route("/{a}", post(rpc_one))
         .route("/{a}/{b}", post(rpc_two))
         .layer(tower_http::compression::CompressionLayer::new().gzip(true))
+        .layer(from_fn(any_origin))
         .with_state(app)
+}
+
+/// Lets a web page of any origin read the public interface, errors included: a page saved to
+/// disk has the origin `null`, and the service answers everyone alike and takes no credentials.
+async fn any_origin(req: HttpRequest, inner: Inner) -> Response {
+    let mut r = if req.method() == Method::OPTIONS {
+        let allow = [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "POST, OPTIONS"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type"),
+            (header::ACCESS_CONTROL_MAX_AGE, "86400"),
+        ];
+        (StatusCode::NO_CONTENT, allow).into_response()
+    } else {
+        inner.run(req).await
+    };
+    r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    r
 }
 
 pub fn admin_router(app: Arc<App>) -> Router {
@@ -53,6 +79,7 @@ pub fn admin_router(app: Arc<App>) -> Router {
         .route("/admin/watch", get(admin_list).post(admin_add))
         .route("/admin/backup", post(admin_backup))
         .route("/admin/explain", post(admin_explain))
+        .route("/admin/calls", get(admin_calls))
         .with_state(app)
 }
 
@@ -129,10 +156,24 @@ async fn one(app: &Arc<App>, chain: &Arc<Chain>, item: &Value) -> String {
             let h = chain.cov.read().unwrap().head;
             ok_raw(&id, &format!("\"{}\"", hex::quantity(h)))
         }
-        "eth_getLogs" => match get_logs(app, chain, &params).await {
-            Ok(body) => ok_raw(&id, &body),
-            Err(e) => refusal_json(&id, &e),
-        },
+        "eth_getLogs" => {
+            let (t, mut route) = (Instant::now(), Route::Held);
+            let out = get_logs(app, chain, &params, &mut route).await;
+            // A malformed question is the caller's, and is not counted.
+            let end = match &out {
+                Ok(_) => Some(route),
+                Err(e) if e.code == -32602 => None,
+                Err(e) if e.code == -32005 => Some(Route::Refused),
+                Err(_) => Some(Route::Failed),
+            };
+            if let Some(end) = end {
+                app.board.count(chain.id, end, t.elapsed());
+            }
+            match out {
+                Ok(body) => ok_raw(&id, &body),
+                Err(e) => refusal_json(&id, &e),
+            }
+        }
         _ => err_json(&id, -32601, "galeed-logs answers eth_getLogs, eth_blockNumber and eth_chainId only"),
     }
 }
@@ -149,14 +190,15 @@ impl From<(i64, String)> for RpcErr {
     }
 }
 
-async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<String, RpcErr> {
+async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, route: &mut Route) -> Result<String, RpcErr> {
     let req = Request::parse(params).map_err(|e| (-32602, e))?;
     if req.matches_nothing() {
         return Ok("[]".into());
     }
     if req.block_hash.is_some() {
         let filter = params.as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
-        let logs = forward_one(app, chain, filter).await?;
+        *route = Route::Forwarded;
+        let logs = Purpose::new("forward").run(forward_one(app, chain, filter)).await?;
         return Ok(Value::Array(logs).to_string());
     }
     let (head, fin) = {
@@ -224,7 +266,7 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
                 let _ = tokio::time::timeout(MENTION_WAIT, chain.mention_lane()).await;
             }
             if !chain.cov.read().unwrap().answers(&f) {
-                let _ = tokio::time::timeout(MENTION_WAIT, chain.prove_empty(&f, &entries)).await;
+                let _ = tokio::time::timeout(MENTION_WAIT, Purpose::new("proof").run(chain.prove_empty(&f, &entries))).await;
             }
             answers = chain.cov.read().unwrap().answers(&f);
         }
@@ -265,7 +307,8 @@ async fn get_logs(app: &Arc<App>, chain: &Arc<Chain>, params: &Value) -> Result<
         });
     }
     f.addresses.sort();
-    let logs = forward_range(app, chain, params, f.from, f.to).await?;
+    *route = Route::Forwarded;
+    let logs = Purpose::new("forward").run(forward_range(app, chain, params, f.from, f.to)).await?;
     Ok(Value::Array(logs).to_string())
 }
 
@@ -352,7 +395,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
             "finalized": fin,
             "checked": c.checked.load(Ordering::Relaxed),
             "upstream": c.main.current().host,
-            "upstreams": c.main.list.iter().enumerate().map(|(i, u)| json!({"host": u.host, "head": st.upstream_heads.get(i).copied().flatten(), "standby": u.standby})).collect::<Vec<_>>(),
+            "upstreams": c.main.list.iter().enumerate().map(|(i, u)| json!({"host": u.host, "head": st.upstream_heads.get(i).copied().flatten(), "standby": u.standby, "resting_seconds": u.rest.left().map(|d| d.as_secs())})).collect::<Vec<_>>(),
             "contracts": nwatch,
             "members": nmember,
             "signatures": nsig,
@@ -434,6 +477,27 @@ async fn admin_add(State(app): State<Arc<App>>, Json(r): Json<AddReq>) -> Respon
     }
 }
 
+#[derive(Deserialize)]
+struct DaysQ {
+    days: Option<u32>,
+}
+
+/// The calls made to each upstream, by UTC day, chain, purpose and method; `?days=` counts
+/// today (default 1). At most a minute behind.
+async fn admin_calls(State(app): State<Arc<App>>, Query(q): Query<DaysQ>) -> Response {
+    let since = db::now() / 86_400 - i64::from(q.days.unwrap_or(1).max(1)) + 1;
+    match app.store.read(move |c| db::load_calls(c, since)).await {
+        Ok(rows) => {
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|r| json!({"day": r.day, "chain": r.chain, "upstream": r.upstream, "purpose": r.purpose, "method": r.method, "calls": r.calls, "limited": r.limited}))
+                .collect();
+            json_response(StatusCode::OK, json!({"calls": rows}).to_string())
+        }
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}).to_string()),
+    }
+}
+
 async fn admin_backup(State(app): State<Arc<App>>) -> Response {
     let Some(b) = app.backup.clone() else {
         return json_response(StatusCode::BAD_REQUEST, r#"{"error":"no [backup] configured"}"#.into());
@@ -482,5 +546,79 @@ mod tests {
             refusal_json(&json!(7), &e),
             r#"{"error":{"code":-32005,"data":{"addresses":["0x01"]},"message":"too wide"},"id":7,"jsonrpc":"2.0"}"#
         );
+    }
+
+    #[tokio::test]
+    async fn a_page_of_any_origin_reads_the_public_interface_and_not_the_admin_one() {
+        const CORS: [&str; 5] = ["allow-origin", "allow-methods", "allow-headers", "max-age", "allow-credentials"];
+        let dir = std::env::temp_dir().join(format!("galeed-logs-origin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db"), 1).unwrap();
+        let serve_on = |r: Router| async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+            url
+        };
+        let http = reqwest::Client::new();
+        for tokens in [vec![], vec!["t".to_string()]] {
+            let app = Arc::new(App {
+                chains: BTreeMap::new(),
+                store: store.clone(),
+                client: Client::new(),
+                tokens,
+                started: Instant::now(),
+                lag_alarm: 60,
+                forward_refused: AtomicU64::new(0),
+                backup: None,
+                names: BTreeMap::new(),
+                board: Board::default(),
+            });
+            let public = serve_on(public_router(app.clone())).await;
+            let admin = serve_on(admin_router(app)).await;
+            let ask = |method: reqwest::Method, url: String| {
+                let http = http.clone();
+                async move {
+                    let r = http.request(method, url).header("origin", "null").body("[]").send().await.unwrap();
+                    let h = CORS.map(|n| {
+                        let all: Vec<_> = r.headers().get_all(format!("access-control-{n}")).iter().collect();
+                        all.iter().map(|v| v.to_str().unwrap()).collect::<Vec<_>>().join("|")
+                    });
+                    (r.status().as_u16(), h)
+                }
+            };
+            for path in ["/base", "/t/base"] {
+                let (status, h) = ask(reqwest::Method::OPTIONS, format!("{public}{path}")).await;
+                assert_eq!((status, h), (204, ["*", "POST, OPTIONS", "content-type", "86400", ""].map(String::from)));
+            }
+            // An unknown chain, a wrong method and an unknown path are refused, readably.
+            let refused = [
+                (reqwest::Method::POST, "/none", 404),
+                (reqwest::Method::GET, "/base", 405),
+                (reqwest::Method::POST, "/a/b/c", 404),
+            ];
+            for (method, path, want) in refused {
+                let (status, h) = ask(method, format!("{public}{path}")).await;
+                assert_eq!((status, h), (want, ["*", "", "", "", ""].map(String::from)), "{path}");
+            }
+            // The status page and its parts load; the figures come once the first round has read them.
+            for (path, kind) in [
+                ("/", "text/html"),
+                ("/page.css", "text/css"),
+                ("/page.js", "text/javascript"),
+                ("/mono-bold.woff2", "font/woff2"),
+            ] {
+                let r = http.get(format!("{public}{path}")).send().await.unwrap();
+                assert_eq!(r.status().as_u16(), 200, "{path}");
+                assert!(r.headers()["content-type"].to_str().unwrap().starts_with(kind), "{path}");
+                assert_eq!(r.headers().contains_key("content-security-policy"), path == "/");
+            }
+            assert_eq!(http.get(format!("{public}/status")).send().await.unwrap().status().as_u16(), 503);
+            for method in [reqwest::Method::GET, reqwest::Method::OPTIONS] {
+                let (_, h) = ask(method, format!("{admin}/admin/calls")).await;
+                assert_eq!(h, [""; 5].map(String::from));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

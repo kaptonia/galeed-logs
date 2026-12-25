@@ -8,6 +8,7 @@ mod db;
 mod hex;
 mod log;
 mod rpc;
+mod status;
 mod upstream;
 
 use anyhow::{bail, Context, Result};
@@ -191,7 +192,9 @@ async fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         forward_refused: Default::default(),
         backup,
         names: chain_names(&cfg),
+        board: Default::default(),
     });
+    tokio::spawn(status::keep(app.clone()));
     tokio::spawn(watchdog(app.clone(), alarms.clone(), cfg.data_dir.clone()));
 
     let public = tokio::net::TcpListener::bind(&cfg.listen)
@@ -211,10 +214,11 @@ async fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     });
     tokio::spawn(reload_on_hup(chains.clone(), config_path.clone()));
 
-    axum::serve(public, rpc::public_router(app)).with_graceful_shutdown(shutdown()).await?;
+    axum::serve(public, rpc::public_router(app.clone())).with_graceful_shutdown(shutdown()).await?;
     for c in chains.values() {
         c.stop();
     }
+    status::flush(&app).await;
     tracing::info!("stopped");
     Ok(())
 }

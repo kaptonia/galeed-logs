@@ -1,8 +1,8 @@
 //! Upstream JSON-RPC nodes: calls, error classes, per-upstream width, failover.
 
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,8 @@ use crate::log::Log;
 pub enum UpErr {
     /// 429 or a rate-limit message: wait, do not narrow.
     RateLimited(String),
+    /// 402: the quota is used up, for hours perhaps.
+    Spent(String),
     /// The upstream refuses the block span or result size: narrow.
     TooWide(String),
     /// No answer within the deadline: narrow a wide span, otherwise try the next upstream.
@@ -25,10 +27,144 @@ impl std::fmt::Display for UpErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UpErr::RateLimited(m) => write!(f, "rate limited: {m}"),
+            UpErr::Spent(m) => write!(f, "quota used up: {m}"),
             UpErr::TooWide(m) => write!(f, "range refused: {m}"),
             UpErr::TimedOut(m) => write!(f, "{m}"),
             UpErr::Failed(m) => write!(f, "{m}"),
         }
+    }
+}
+
+/// The first rest after a rate limit, doubled each time the limit comes back within `EASED`
+/// of the rest before, and the longest.
+const REST: Duration = Duration::from_secs(5);
+const REST_MOST: Duration = Duration::from_secs(60);
+const EASED: Duration = Duration::from_secs(60);
+/// The rest of a node whose quota is used up.
+const REST_SPENT: Duration = Duration::from_secs(600);
+
+/// How long a node that refused for its rate limit is left alone, so that the limit can lift.
+/// Shared by every set that names the node.
+#[derive(Default)]
+pub struct Rest(Mutex<RestState>);
+
+#[derive(Default)]
+struct RestState {
+    /// The method the limit was met on. A node may limit log calls alone.
+    method: String,
+    noted: Option<Instant>,
+    until: Option<Instant>,
+    step: Duration,
+}
+
+impl Rest {
+    /// What is left of the rest; None when the node may be asked.
+    pub fn left(&self) -> Option<Duration> {
+        let until = self.0.lock().unwrap().until?;
+        until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+    }
+
+    /// A call begun at `begun` met the rate limit. Calls under way when the rest began say
+    /// nothing new.
+    fn limited(&self, begun: Instant, method: &str) {
+        let mut s = self.0.lock().unwrap();
+        if s.noted.is_some_and(|t| t >= begun) {
+            return;
+        }
+        let now = Instant::now();
+        let again = s.until.is_some_and(|u| now < u + EASED);
+        s.step = if again { (s.step * 2).clamp(REST, REST_MOST) } else { REST };
+        s.noted = Some(now);
+        s.until = Some(now + s.step);
+        s.method = method.to_string();
+    }
+
+    fn spent(&self, method: &str) {
+        let mut s = self.0.lock().unwrap();
+        let now = Instant::now();
+        s.noted = Some(now);
+        s.until = Some(now + REST_SPENT);
+        s.step = REST;
+        s.method = method.to_string();
+    }
+
+    /// A call begun at `begun` was answered: a rest that began before it, on the same method,
+    /// is over.
+    fn answered(&self, begun: Instant, method: &str) {
+        let mut s = self.0.lock().unwrap();
+        let now = Instant::now();
+        if s.until.is_some_and(|u| u > now) && s.noted.is_some_and(|t| t < begun) && s.method == method {
+            s.until = Some(now);
+        }
+    }
+}
+
+/// Whether a piece of work may turn to a standby upstream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Standby {
+    Yes,
+    No,
+    /// Not while a regular upstream rests: the work can wait for it.
+    UnlessResting,
+}
+
+/// What the calls of a task are for. It is counted by this name, and decides which upstreams
+/// are asked while some of them rest.
+#[derive(Debug, Clone)]
+pub struct Purpose {
+    pub name: &'static str,
+    pub standby: Standby,
+    /// The task comes back soon by itself: of the resting upstreams only the one due first is
+    /// asked, once nothing else answered. Otherwise all of them are.
+    pub patient: bool,
+    /// Set once a standby upstream was asked.
+    pub used_standby: Arc<AtomicBool>,
+}
+
+impl Purpose {
+    pub fn new(name: &'static str) -> Purpose {
+        Purpose {
+            name,
+            standby: Standby::Yes,
+            patient: false,
+            used_standby: Arc::default(),
+        }
+    }
+    pub fn standby(mut self, s: Standby) -> Purpose {
+        self.standby = s;
+        self
+    }
+    pub fn patient(mut self) -> Purpose {
+        self.patient = true;
+        self
+    }
+    /// Run `f` for this purpose.
+    pub async fn run<F: std::future::Future>(self, f: F) -> F::Output {
+        PURPOSE.scope(self, f).await
+    }
+}
+
+tokio::task_local! {
+    static PURPOSE: Purpose;
+}
+
+/// One counted line: the upstream's label, the purpose, the method.
+pub type TallyKey = (String, &'static str, String);
+
+/// Calls made, and of those the ones refused for a rate limit or a used-up quota, since the
+/// last `take`.
+#[derive(Default)]
+pub struct Tally(Mutex<BTreeMap<TallyKey, (u64, u64)>>);
+
+impl Tally {
+    fn add(&self, label: &str, purpose: &'static str, method: &str, limited: bool) {
+        let mut t = self.0.lock().unwrap();
+        let e = t.entry((label.to_string(), purpose, method.to_string())).or_default();
+        e.0 += 1;
+        e.1 += limited as u64;
+    }
+    pub fn take(&self) -> BTreeMap<TallyKey, (u64, u64)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
     }
 }
 
@@ -43,6 +179,10 @@ pub struct Upstream {
     pub standby: bool,
     /// Log calls a UTC day the comparison may spend on this standby upstream; 0 is never.
     pub reconcile_calls: u64,
+    /// The host, numbered when several upstreams of a list share it (two keys, say).
+    pub label: String,
+    pub rest: Arc<Rest>,
+    tally: Arc<Tally>,
 }
 
 impl Upstream {
@@ -53,13 +193,23 @@ impl Upstream {
             .unwrap_or_else(|| "upstream".into());
         Upstream {
             url,
+            label: host.clone(),
             host,
             max,
             width: AtomicU64::new(max),
             streak: AtomicU32::new(0),
             standby: false,
             reconcile_calls: 0,
+            rest: Arc::default(),
+            tally: Arc::default(),
         }
+    }
+    /// Share the rest of the node and the chain's count of calls with other sets.
+    pub fn shared(mut self, label: String, rest: Arc<Rest>, tally: Arc<Tally>) -> Upstream {
+        self.label = label;
+        self.rest = rest;
+        self.tally = tally;
+        self
     }
     pub fn standby(mut self, standby: bool) -> Upstream {
         self.standby = standby;
@@ -99,6 +249,9 @@ pub struct Header {
 
 pub fn classify(status: u16, body_msg: &str) -> UpErr {
     let m = body_msg.to_ascii_lowercase();
+    if status == 402 {
+        return UpErr::Spent(trim(body_msg));
+    }
     if status == 429
         || m.contains("rate limit")
         || m.contains("too many requests")
@@ -174,6 +327,34 @@ impl Client {
     }
 
     pub async fn call_within(&self, u: &Upstream, method: &str, params: Value, deadline: Duration) -> Result<Value, UpErr> {
+        let begun = Instant::now();
+        let r = self.send(u, method, params, deadline).await;
+        let limited = match &r {
+            Err(UpErr::RateLimited(_)) => {
+                u.rest.limited(begun, method);
+                true
+            }
+            Err(UpErr::Spent(_)) => {
+                u.rest.spent(method);
+                true
+            }
+            Ok(_) => {
+                u.rest.answered(begun, method);
+                false
+            }
+            Err(_) => false,
+        };
+        let purpose = PURPOSE.try_with(|p| {
+            if u.standby {
+                p.used_standby.store(true, Ordering::Relaxed);
+            }
+            p.name
+        });
+        u.tally.add(&u.label, purpose.unwrap_or("other"), method, limited);
+        r
+    }
+
+    async fn send(&self, u: &Upstream, method: &str, params: Value, deadline: Duration) -> Result<Value, UpErr> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let fail = |e: reqwest::Error| {
             if e.is_timeout() {
@@ -370,14 +551,46 @@ impl UpstreamSet {
         self.list[self.current_index()].clone()
     }
 
-    /// Indexes to try: the regular upstreams from the current one on, then the standby ones.
+    /// Indexes to try: the regular upstreams from the current one on, then the standby ones the
+    /// task may turn to, then the ones resting after a rate limit, the one due first in front.
+    /// A patient task asks only that one of them.
     pub fn order(&self) -> Vec<usize> {
+        let (standby, patient) = PURPOSE.try_with(|p| (p.standby, p.patient)).unwrap_or((Standby::Yes, false));
         let n = self.list.len();
         let c = self.current_index();
-        let ring = (0..n).map(|k| (c + k) % n);
-        let (mut regular, standby): (Vec<usize>, Vec<usize>) = ring.partition(|&i| !self.list[i].standby);
-        regular.extend(standby);
-        regular
+        let ring: Vec<usize> = (0..n).map(|k| (c + k) % n).collect();
+        let left: Vec<Option<Duration>> = self.list.iter().map(|u| u.rest.left()).collect();
+        let regular = |i: &usize| !self.list[*i].standby;
+        let mut out: Vec<usize> = ring.iter().copied().filter(|i| regular(i) && left[*i].is_none()).collect();
+        let mut resting: Vec<usize> = ring.iter().copied().filter(|i| regular(i) && left[*i].is_some()).collect();
+        let may = match standby {
+            Standby::Yes => true,
+            Standby::No => false,
+            Standby::UnlessResting => resting.is_empty(),
+        };
+        if may {
+            out.extend(ring.iter().copied().filter(|i| !regular(i) && left[*i].is_none()));
+        }
+        resting.sort_by_key(|&i| left[i]);
+        if patient {
+            resting.truncate(1);
+        }
+        out.extend(resting);
+        if out.is_empty() {
+            return ring;
+        }
+        out
+    }
+
+    /// How long until a regular upstream may be asked; zero when one may be now.
+    pub fn regular_in(&self) -> Duration {
+        let regular = self.list.iter().filter(|u| !u.standby);
+        regular.map(|u| u.rest.left().unwrap_or_default()).min().unwrap_or_default()
+    }
+
+    /// Whether a standby upstream may be asked now.
+    pub fn standby_ready(&self) -> bool {
+        self.list.iter().any(|u| u.standby && u.rest.left().is_none())
     }
 
     /// Keep asking upstream `i` first from now on. A standby upstream is never kept.
@@ -518,6 +731,7 @@ mod tests {
         assert!(matches!(classify(200, "maximum 1400 blocks without an access key"), UpErr::TooWide(_)));
         assert!(matches!(classify(200, "query returned more than 10000 results"), UpErr::TooWide(_)));
         assert!(matches!(classify(429, "slow down"), UpErr::RateLimited(_)));
+        assert!(matches!(classify(402, "node answered HTTP 402"), UpErr::Spent(_)));
         assert!(matches!(classify(200, "error code: 1015"), UpErr::RateLimited(_)));
         assert!(matches!(classify(200, "4444 pruned history unavailable"), UpErr::Failed(_)));
         assert!(matches!(classify(200, "execution reverted"), UpErr::Failed(_)));
@@ -555,5 +769,66 @@ mod tests {
         assert_eq!(set.order(), vec![2, 0, 3, 1]);
         set.settle_on(3);
         assert_eq!(set.current_index(), 2);
+    }
+
+    #[test]
+    fn a_rest_doubles_when_the_limit_comes_back_and_ends_with_an_answer() {
+        let r = Rest::default();
+        let secs = |r: &Rest| r.left().map(|d| d.as_secs_f64().round() as u64);
+        assert_eq!(secs(&r), None);
+        let early = Instant::now();
+        r.limited(early, "logs");
+        assert_eq!(secs(&r), Some(5));
+        // Calls under way when it began change nothing, refused or answered.
+        r.limited(early, "logs");
+        r.answered(early, "logs");
+        assert_eq!(secs(&r), Some(5));
+        for want in [10, 20, 40, 60, 60] {
+            r.limited(Instant::now(), "logs");
+            assert_eq!(secs(&r), Some(want));
+        }
+        // An answer to another method says nothing about the limit.
+        r.answered(Instant::now(), "header");
+        assert_eq!(secs(&r), Some(60));
+        r.answered(Instant::now(), "logs");
+        assert_eq!(secs(&r), None);
+        // Quiet for a minute after a rest, it starts over.
+        r.limited(Instant::now(), "logs");
+        assert_eq!(secs(&r), Some(60));
+        {
+            let mut s = r.0.lock().unwrap();
+            s.until = Instant::now().checked_sub(Duration::from_secs(61));
+        }
+        r.limited(Instant::now(), "logs");
+        assert_eq!(secs(&r), Some(5));
+        r.spent("logs");
+        assert_eq!(secs(&r), Some(600));
+    }
+
+    #[tokio::test]
+    async fn resting_upstreams_come_last_and_the_purpose_decides_on_the_standby_ones() {
+        let up = |s: bool| Arc::new(Upstream::new("https://node.example".into(), 100).standby(s));
+        let set = UpstreamSet::new(vec![up(false), up(false), up(true), up(false)]);
+        let order = |p: Purpose| p.run(async { set.order() });
+        let bulk = || Purpose::new("t").standby(Standby::UnlessResting).patient();
+        assert_eq!(set.order(), vec![0, 1, 3, 2]);
+        assert_eq!(order(bulk()).await, vec![0, 1, 3, 2]);
+        set.list[1].rest.limited(Instant::now(), "logs");
+        set.list[0].rest.limited(Instant::now(), "logs");
+        // A call begun in the very instant the limit was noted counts as under way.
+        std::thread::sleep(Duration::from_millis(1));
+        set.list[0].rest.limited(Instant::now(), "logs");
+        assert_eq!(set.order(), vec![3, 2, 1, 0]);
+        assert_eq!(order(Purpose::new("t").patient()).await, vec![3, 2, 1]);
+        assert_eq!(order(bulk()).await, vec![3, 1]);
+        assert_eq!(order(Purpose::new("t").standby(Standby::No)).await, vec![3, 1, 0]);
+        assert_eq!(set.regular_in(), Duration::ZERO);
+        set.list[3].rest.limited(Instant::now(), "logs");
+        assert!(set.regular_in() > Duration::from_secs(4));
+        // A standby one without quota is not asked, and a list of nothing else still is.
+        set.list[2].rest.spent("logs");
+        assert!(!set.standby_ready());
+        assert_eq!(set.order(), vec![1, 3, 0]);
+        assert_eq!(UpstreamSet::new(vec![set.list[2].clone()]).order(), vec![0]);
     }
 }

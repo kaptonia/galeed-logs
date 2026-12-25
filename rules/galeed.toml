@@ -122,6 +122,11 @@ signature = "Founded(bytes32,uint256,uint256,uint256,address,address)"
 [[event]]
 signature = "PanelFrozen(address,address,uint256,bytes32,address)"
 
+# Emitted by each public split instance (galeed.payout/1) for every part it pays out. The
+# products sum them by instance, token and payee, from the chain's first Galeed block.
+[[event]]
+signature = "Paid(address,address,uint256)"
+
 # Bridge moves the wallets follow: deposits on L1 (ETH and tokens, on every OP-stack
 # chain's L1 bridge), CCTP burns on every chain, withdrawals on L2.
 [[event]]
