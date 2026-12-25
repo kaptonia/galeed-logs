@@ -140,9 +140,12 @@ pub async fn keep(app: Arc<App>) {
     let mut strata: BTreeMap<u64, Strata> = BTreeMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(LOOK as u64));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    for n in 0u64.. {
+    let mut looks = 0u64;
+    loop {
         tick.tick().await;
         app.board.look(&app);
+        let n = looks;
+        looks += 1;
         if n % 6 != 0 {
             continue;
         }
