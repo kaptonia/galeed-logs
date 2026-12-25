@@ -482,7 +482,15 @@ function words() {
   if (health) buildChains();
   if (status) drawStatus();
 }
-$('lang').onclick = () => { lang = lang === 'zh' ? 'en' : 'zh'; store.set('lang', lang); words(); };
+$('lang').onclick = () => {
+  lang = lang === 'zh' ? 'en' : 'zh';
+  store.set('lang', lang);
+  // The address keeps the language shown, for a reload or a shared link.
+  const here = new URL(location.href);
+  here.searchParams.set('lang', lang);
+  history.replaceState(null, '', here);
+  words();
+};
 
 const get = async (path, ms) => {
   const r = await fetch(path, { signal: AbortSignal.timeout(ms) });
