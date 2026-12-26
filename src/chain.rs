@@ -69,8 +69,11 @@ pub struct Coverage {
     pub start_block: u64,
     pub head: u64,
     pub head_hash: [u8; 32],
-    /// The head block's own time, Unix seconds.
+    /// The head block's own time, Unix seconds. While the blocks a reorg took away are read
+    /// again it stays the time of the head before it: that stretch was reached once.
     pub head_time: u64,
+    /// The head before a rollback, until it is reached again.
+    pub refilling_to: Option<u64>,
     pub final_num: u64,
     pub final_hash: [u8; 32],
     /// address -> (from_block, covered_to)
@@ -523,6 +526,7 @@ impl Chain {
         let mut c = self.cov.write().unwrap();
         if c.head == cov.head && c.head_time > 0 {
             cov.head_time = c.head_time;
+            cov.refilling_to = c.refilling_to;
         }
         *c = cov;
         Ok(())
@@ -530,7 +534,8 @@ impl Chain {
 
     /// How old the newest indexed block is, in seconds; 0 while it is as fresh as the chain's
     /// own block interval allows. It depends on nothing but that block and the clock, so it
-    /// grows whatever keeps the index from advancing.
+    /// grows whatever keeps the index from advancing. A rollback after a reorg does not add to
+    /// it; a refill that gets stuck does, as the clock goes on.
     pub fn behind_seconds(&self) -> u64 {
         behind(self.cov.read().unwrap().head_time, db::now() as u64, fast_chain(self.id))
     }
@@ -738,11 +743,14 @@ impl Chain {
         }
         if latest.number <= h {
             if latest.number == h && latest.hash == head_hash {
-                self.cov.write().unwrap().head_time = latest.time;
+                let mut c = self.cov.write().unwrap();
+                c.head_time = latest.time;
+                c.refilling_to = None;
             }
             return Ok(false);
         }
-        let end = latest.number.min(h + FOLLOW_SPAN);
+        let latest_number = latest.number;
+        let end = latest_number.min(h + FOLLOW_SPAN);
         let next = if latest.number == h + 1 {
             latest
         } else {
@@ -755,7 +763,9 @@ impl Chain {
         {
             // The head is no newer than the block after it.
             let mut c = self.cov.write().unwrap();
-            c.head_time = c.head_time.min(next.time);
+            if c.refilling_to.is_none() {
+                c.head_time = c.head_time.min(next.time);
+            }
         }
         let end_header = if end == latest.number {
             latest
@@ -795,7 +805,10 @@ impl Chain {
             }
             c.head = end;
             c.head_hash = end_header.hash;
-            c.head_time = end_header.time;
+            if end == latest_number || c.refilling_to.map_or(true, |to| end >= to) {
+                c.head_time = end_header.time;
+                c.refilling_to = None;
+            }
         }
         Purpose::new("code").run(self.promote(&logs)).await;
         self.end_mentions(&logs).await;
@@ -832,7 +845,7 @@ impl Chain {
             }
             c.head = fnum;
             c.head_hash = fhash;
-            c.head_time = canonical.time;
+            c.refilling_to = c.refilling_to.max(Some(h));
         }
         let id = self.id;
         let detail = format!("rolled back from {h} to {fnum}");
@@ -2329,6 +2342,38 @@ mod tests {
         // And it is gone once the head moves.
         n.budget.store(100, Ordering::Relaxed);
         c.round().await.unwrap();
+        assert_eq!(c.behind_seconds(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_rollback_does_not_make_the_head_old_but_a_stuck_refill_does() {
+        let now = db::now() as u64;
+        let (n, cfg) = node(now - GENESIS - 2_500, 1_000).await;
+        let c = chain_at("rollback", now - GENESIS - 2_500, vec![cfg]).await;
+        while c.backfill_step().await.unwrap() {}
+        n.latest.store(now - GENESIS, Ordering::Relaxed);
+        while c.round().await.unwrap() {}
+        assert_eq!(c.behind_seconds(), 0);
+        // The head turns out to be of another branch: back to the finalized block, 2,500 s old.
+        c.cov.write().unwrap().head_hash = [9; 32];
+        n.latest.fetch_add(1, Ordering::Relaxed);
+        assert!(c.round().await.unwrap());
+        assert_eq!(c.cov.read().unwrap().head, now - GENESIS - 2_500);
+        assert_eq!(c.behind_seconds(), 0);
+        // On the way up again it is not behind either.
+        assert!(c.round().await.unwrap());
+        assert!(c.cov.read().unwrap().head < now - GENESIS);
+        assert_eq!(c.behind_seconds(), 0);
+        // The refill gets stuck, and the clock goes on.
+        n.budget.store(0, Ordering::Relaxed);
+        assert!(c.round().await.is_err());
+        c.cov.write().unwrap().head_time -= 100;
+        assert!(c.behind_seconds() >= 100);
+        // Reached again: the head tells its own time as before.
+        n.budget.store(100, Ordering::Relaxed);
+        while c.round().await.unwrap() {}
+        let cov = c.cov.read().unwrap().clone();
+        assert_eq!((cov.head, cov.head_time, cov.refilling_to), (now - GENESIS + 1, now + 1, None));
         assert_eq!(c.behind_seconds(), 0);
     }
 
