@@ -73,6 +73,13 @@ name = "eravon-logic"
 address = "0x63c2C2a4b21Ad15d68F2A42e746feDB1D8470875"
 deploy = { 11155111 = 12010705, 11155420 = 52436783, 1 = 26496128, 10 = 160086565, 8453 = 70877549, 84532 = 74004600 }
 
+# The logic contract of December 2026. Orders on the one above run to their end there, so
+# both are collected.
+[[contract]]
+name = "eravon-logic-2"
+address = "0xAabe2B547b555d08c26ad09CEc4D9436bD5C2F80"
+deploy = { 11155111 = 12419355, 11155420 = 53261611, 1 = 26717660, 10 = 161363659, 8453 = 75678669, 84532 = 77019497 }
+
 [[contract]]
 name = "eravon-verifier"
 address = "0x86e73507BB79c888C968Fe7eF733688957af18aF"
@@ -150,12 +157,12 @@ signature = "WithdrawalInitiated(address,address,address,address,uint256,bytes)"
 # transaction and emits its first event in a later one, usually within a few blocks: Opened
 # when it opens, or Refunded when it was paid for and is refunded without ever opening. That
 # first log is taken as its birth.
-# `events` is every event either logic contract emits (the current one and the Sepolia
+# `events` is every event any of the logic contracts emits (both generations and the Sepolia
 # trial), with the venue interface's Seated, Committed and Anchored.
 [[class]]
 name = "eravon-instance"
 via = ["Opened(bytes32,address,address,address,uint256,bytes32)", "Refunded(uint8)"]
-eip1167 = ["0x63c2C2a4b21Ad15d68F2A42e746feDB1D8470875", "0x092d6f5B8078441958cD165919041e3AeEA01Bca"]
+eip1167 = ["0x63c2C2a4b21Ad15d68F2A42e746feDB1D8470875", "0x092d6f5B8078441958cD165919041e3AeEA01Bca", "0xAabe2B547b555d08c26ad09CEc4D9436bD5C2F80"]
 birth = "first-log"
 events = [
   "Opened(bytes32,address,address,address,uint256,bytes32)",

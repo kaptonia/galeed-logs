@@ -575,9 +575,9 @@ mod tests {
         let r = parse_rules(BUILTIN_RULES).unwrap();
         assert_eq!(r[&11155111].start_block, Some(11715660));
         assert_eq!(r[&8453].start_block, Some(52140621));
-        assert_eq!(r[&8453].contracts.len(), 8);
+        assert_eq!(r[&8453].contracts.len(), 9);
         assert_eq!(r[&84532].start_block, Some(74004532));
-        assert_eq!(r[&84532].contracts.len(), 8);
+        assert_eq!(r[&84532].contracts.len(), 9);
         let inst = r[&1].classes.iter().find(|c| c.name == "eravon-instance").unwrap();
         assert_eq!(
             hex::encode(&inst.code_hashes[0]),
@@ -586,6 +586,10 @@ mod tests {
         assert_eq!(
             hex::encode(&inst.code_hashes[1]),
             "0xabf13145f75f09139e0ff2b1ad9f379869ca80fa93451e22ea6dde467938ed47"
+        );
+        assert_eq!(
+            hex::encode(&inst.code_hashes[2]),
+            "0x231091139f91a9d0914d6e477cb7b93aaac3dc3bbffd0cf452fe6f1fd0cf5519"
         );
     }
 

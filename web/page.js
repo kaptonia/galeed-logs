@@ -30,7 +30,7 @@ const T = {
     token: '<访问令牌>', badAddr: '地址格式不正确。请输入以 0x 开头的 40 位十六进制地址。', yes: ms => `已收录 · ${ms} 毫秒`, no: '未收录', fail: '无法读取', checking: '正在检查',
     events: '事件', bridge: '跨链转移', extra: '自动收录', sinceBlock: n => `自第 ${n} 块`,
     cls: { 'eravon-instance': '每笔 Eravon 订单的合约', company: '公司合约' }, men: '转入 Eravon 订单合约的任何代币', join: '、', stop: '。',
-    names: { 'galeed-registry': '登记合约', 'succession-book': '继任簿', 'zikaron-registry': '登记合约', 'zikaron-registry-sepolia': '登记合约', 'zikaron-revocation': '撤销合约', 'zikaron-revocation-sepolia': '撤销合约', 'eravon-board': '公告板', 'eravon-panel': '名册', 'eravon-logic': '订单合约', 'eravon-verifier': '验证合约', 'eravon-logic-trial': '订单合约（试用）', 'eravon-reference-instance': '参考订单' },
+    names: { 'galeed-registry': '登记合约', 'succession-book': '继任簿', 'zikaron-registry': '登记合约', 'zikaron-registry-sepolia': '登记合约', 'zikaron-revocation': '撤销合约', 'zikaron-revocation-sepolia': '撤销合约', 'eravon-board': '公告板', 'eravon-panel': '名册', 'eravon-logic': '订单合约', 'eravon-logic-2': '订单合约（新一代）', 'eravon-verifier': '验证合约', 'eravon-logic-trial': '订单合约（试用）', 'eravon-reference-instance': '参考订单' },
     others: '其他', chain1: '以太坊主网', chain10: 'OP 主网',
   },
   en: {
@@ -56,7 +56,7 @@ const T = {
     token: '<access token>', badAddr: 'This is not a valid address. Please enter 0x followed by 40 hexadecimal digits.', yes: ms => `Covered · ${ms} ms`, no: 'Not covered', fail: 'Cannot be read', checking: 'Checking',
     events: 'Events', bridge: 'Bridge transfers', extra: 'Added automatically', sinceBlock: n => `from block ${n}`,
     cls: { 'eravon-instance': 'The contract of every Eravon order', company: 'Company contracts' }, men: 'any token sent to an Eravon order contract', join: '; ', stop: '.',
-    names: { 'galeed-registry': 'Registry', 'succession-book': 'Succession book', 'zikaron-registry': 'Registry', 'zikaron-registry-sepolia': 'Registry', 'zikaron-revocation': 'Revocations', 'zikaron-revocation-sepolia': 'Revocations', 'eravon-board': 'Board', 'eravon-panel': 'Panel book', 'eravon-logic': 'Order contract', 'eravon-verifier': 'Verifier', 'eravon-logic-trial': 'Order contract (trial)', 'eravon-reference-instance': 'Reference order' },
+    names: { 'galeed-registry': 'Registry', 'succession-book': 'Succession book', 'zikaron-registry': 'Registry', 'zikaron-registry-sepolia': 'Registry', 'zikaron-revocation': 'Revocations', 'zikaron-revocation-sepolia': 'Revocations', 'eravon-board': 'Board', 'eravon-panel': 'Panel book', 'eravon-logic': 'Order contract', 'eravon-logic-2': 'Order contract (new generation)', 'eravon-verifier': 'Verifier', 'eravon-logic-trial': 'Order contract (trial)', 'eravon-reference-instance': 'Reference order' },
     others: 'Others', chain1: 'Ethereum', chain10: 'OP Mainnet',
   },
 };
