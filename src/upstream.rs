@@ -168,6 +168,9 @@ impl Tally {
     }
 }
 
+/// What is known of a node whichever set asks it: its rest and the highest block it has shown.
+pub type Node = (Arc<Rest>, Arc<AtomicU64>);
+
 pub struct Upstream {
     pub url: String,
     /// Host only, for /health and logs (the URL may carry a key).
@@ -182,6 +185,8 @@ pub struct Upstream {
     /// The host, numbered when several upstreams of a list share it (two keys, say).
     pub label: String,
     pub rest: Arc<Rest>,
+    /// The highest block the node has shown it holds, shared like its rest.
+    seen: Arc<AtomicU64>,
     tally: Arc<Tally>,
 }
 
@@ -201,13 +206,15 @@ impl Upstream {
             standby: false,
             reconcile_calls: 0,
             rest: Arc::default(),
+            seen: Arc::default(),
             tally: Arc::default(),
         }
     }
-    /// Share the rest of the node and the chain's count of calls with other sets.
-    pub fn shared(mut self, label: String, rest: Arc<Rest>, tally: Arc<Tally>) -> Upstream {
+    /// Share what is known of the node and the chain's count of calls with other sets.
+    pub fn shared(mut self, label: String, (rest, seen): Node, tally: Arc<Tally>) -> Upstream {
         self.label = label;
         self.rest = rest;
+        self.seen = seen;
         self.tally = tally;
         self
     }
@@ -389,7 +396,9 @@ impl Client {
 
     pub async fn header(&self, u: &Upstream, block: &str) -> Result<Header, UpErr> {
         let v = self.call_within(u, "eth_getBlockByNumber", json!([block, false]), QUICK).await?;
-        parse_header(&v).ok_or_else(|| UpErr::Failed(format!("{} has no block {block}", u.host)))
+        let h = parse_header(&v).ok_or_else(|| UpErr::Failed(format!("{} has no block {block}", u.host)))?;
+        u.seen.fetch_max(h.number, Ordering::Relaxed);
+        Ok(h)
     }
 
     /// `token.balanceOf(holder)` at `block`, the raw return data.
@@ -419,9 +428,18 @@ impl Client {
 
     pub async fn block_number(&self, u: &Upstream) -> Result<u64, UpErr> {
         let v = self.call_within(u, "eth_blockNumber", json!([]), QUICK).await?;
-        v.as_str()
+        let n = v
+            .as_str()
             .and_then(hex::parse_quantity)
-            .ok_or_else(|| UpErr::Failed(format!("{} answered eth_blockNumber malformed", u.host)))
+            .ok_or_else(|| UpErr::Failed(format!("{} answered eth_blockNumber malformed", u.host)))?;
+        u.seen.fetch_max(n, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    /// Whether the node has reached `block`: from what it has shown, else by asking it now.
+    /// A node may answer a log query past its own head with nothing instead of an error.
+    pub async fn reached(&self, u: &Upstream, block: u64) -> Result<bool, UpErr> {
+        Ok(u.seen.load(Ordering::Relaxed) >= block || self.block_number(u).await? >= block)
     }
 
     /// One eth_getLogs call for our own keys, with shape checks.

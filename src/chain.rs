@@ -12,7 +12,7 @@ use crate::config::{Birth, ChainConfig, ChainRules, Class, Mention};
 use crate::db::{self, ChainRow, Store};
 use crate::hex;
 use crate::log::{Filter, Log};
-use crate::upstream::{fetch_prefix, fetch_range, first_ok, Client, Header, Keys, Purpose, Rest, Standby, Tally, Upstream, UpstreamSet, BULK, QUICK};
+use crate::upstream::{fetch_prefix, fetch_range, first_ok, Client, Header, Keys, Purpose, Standby, Tally, Upstream, UpstreamSet, BULK, QUICK};
 
 /// Largest span the backfiller reads at once. What it read before a failure is kept.
 const COMMIT_SPAN: u64 = 50_000;
@@ -314,22 +314,22 @@ impl Asked {
     }
 }
 
-/// The rests of a chain's upstreams, by URL.
-type Rests = HashMap<String, Arc<Rest>>;
+/// What is known of a chain's upstreams, by URL.
+type Nodes = HashMap<String, crate::upstream::Node>;
 
-fn set_of(list: &[crate::config::UpstreamConfig], rests: &mut Rests, tally: &Arc<Tally>) -> Result<UpstreamSet> {
+fn set_of(list: &[crate::config::UpstreamConfig], nodes: &mut Nodes, tally: &Arc<Tally>) -> Result<UpstreamSet> {
     let mut v = Vec::new();
     let mut hosts: HashMap<String, u32> = HashMap::new();
     for u in list {
         let url = u.url()?;
-        let rest = rests.entry(url.clone()).or_default().clone();
+        let node = nodes.entry(url.clone()).or_default().clone();
         let up = Upstream::new(url, u.max_blocks());
         let n = hosts.entry(up.host.clone()).or_default();
         *n += 1;
         let label = if *n == 1 { up.host.clone() } else { format!("{} #{n}", up.host) };
         v.push(Arc::new(up.standby(u.standby()).reconcile_calls(u.reconcile_calls()).shared(
             label,
-            rest,
+            node,
             tally.clone(),
         )));
     }
@@ -352,18 +352,18 @@ fn default_poll_ms(id: u64) -> u64 {
 
 impl Chain {
     pub async fn open(cfg: &ChainConfig, rules: ChainRules, store: Arc<Store>, client: Client, alarms: Arc<Alarms>) -> Result<Arc<Chain>> {
-        let mut rests = Rests::new();
+        let mut nodes = Nodes::new();
         let tally = Arc::new(Tally::default());
-        let main = set_of(&cfg.upstreams, &mut rests, &tally)?;
+        let main = set_of(&cfg.upstreams, &mut nodes, &tally)?;
         let archive = if cfg.archive.is_empty() {
-            set_of(&cfg.upstreams, &mut rests, &tally)?
+            set_of(&cfg.upstreams, &mut nodes, &tally)?
         } else {
-            set_of(&cfg.archive, &mut rests, &tally)?
+            set_of(&cfg.archive, &mut nodes, &tally)?
         };
         let forward = if cfg.forward.is_empty() {
-            set_of(&cfg.upstreams, &mut rests, &tally)?
+            set_of(&cfg.upstreams, &mut nodes, &tally)?
         } else {
-            set_of(&cfg.forward, &mut rests, &tally)?
+            set_of(&cfg.forward, &mut nodes, &tally)?
         };
         let poll = Duration::from_millis(cfg.poll_ms.unwrap_or(default_poll_ms(cfg.id)));
         let chain = Arc::new(Chain {

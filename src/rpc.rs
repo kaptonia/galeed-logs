@@ -323,14 +323,17 @@ async fn forward_one(app: &Arc<App>, chain: &Arc<Chain>, filter: Value) -> Resul
     .map_err(|e| (-32000, format!("upstream: {e}")).into())
 }
 
-/// Forward a filter over `[from, to]`, cut to the upstream width, results concatenated.
+/// Forward a filter over `[from, to]`, cut to the upstream width, results concatenated. A
+/// node's answer counts only once it has reached the last block asked for.
 async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from: u64, to: u64) -> Result<Vec<Value>, RpcErr> {
     let base = params.as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
     let mut out = Vec::new();
     let mut at = from;
     let mut calls = 0;
+    let mut waited = false;
     while at <= to {
         let mut done = false;
+        let mut behind = false;
         let mut errors = Vec::new();
         'ups: for i in chain.forward.order() {
             let u = chain.forward.list[i].clone();
@@ -340,6 +343,18 @@ async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from:
                     return Err((-32005, "too many upstream calls for this range, narrow it".to_string()).into());
                 }
                 let end = to.min(at + u.width() - 1);
+                match app.client.reached(&u, end).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        behind = true;
+                        errors.push(format!("{} has not reached block {end}", u.host));
+                        continue 'ups;
+                    }
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        continue 'ups;
+                    }
+                }
                 let mut filter = base.clone();
                 if let Some(o) = filter.as_object_mut() {
                     o.insert("fromBlock".into(), Value::String(hex::quantity(at)));
@@ -366,10 +381,32 @@ async fn forward_range(app: &Arc<App>, chain: &Arc<Chain>, params: &Value, from:
             }
         }
         if !done {
+            // Asked for a block just mined: once the follower has it, so has a node.
+            if behind && !waited && head_reaches(chain, to).await {
+                waited = true;
+                continue;
+            }
             return Err((-32000, format!("upstream: {}", errors.join("; "))).into());
         }
     }
     Ok(out)
+}
+
+/// Wait for the head to come from below `to` up to it; false when it does not in time, or was
+/// there already.
+async fn head_reaches(chain: &Chain, to: u64) -> bool {
+    let head = || chain.cov.read().unwrap().head;
+    if head() >= to {
+        return false;
+    }
+    let deadline = Instant::now() + TAIL_WAIT;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if head() >= to {
+            return true;
+        }
+    }
+    false
 }
 
 // ------------------------------------------------------------------ health
@@ -546,6 +583,100 @@ mod tests {
             refusal_json(&json!(7), &e),
             r#"{"error":{"code":-32005,"data":{"addresses":["0x01"]},"message":"too wide"},"id":7,"jsonrpc":"2.0"}"#
         );
+    }
+
+    /// A node at the returned head that answers a log query past it with what it has, and
+    /// holds one log, in block 95. The second counter is its log calls.
+    async fn silent_node(head: u64) -> (Arc<AtomicU64>, Arc<AtomicU64>, crate::config::UpstreamConfig) {
+        let (at, asked) = (Arc::new(AtomicU64::new(head)), Arc::new(AtomicU64::new(0)));
+        let (h, n) = (at.clone(), asked.clone());
+        let app = Router::new().fallback(move |q: Json<Value>| {
+            let (h, n) = (h.clone(), n.clone());
+            async move {
+                let head = h.load(Ordering::Relaxed);
+                Json(match q["method"].as_str().unwrap() {
+                    "eth_blockNumber" => json!({"jsonrpc": "2.0", "id": 1, "result": hex::quantity(head)}),
+                    "eth_getBlockByNumber" => {
+                        let hash = format!("0x{head:064x}");
+                        json!({"jsonrpc": "2.0", "id": 1, "result": {"number": hex::quantity(head), "hash": hash, "parentHash": hash, "timestamp": "0x1"}})
+                    }
+                    "eth_getLogs" => {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        let b = |k: &str| hex::parse_quantity(q["params"][0][k].as_str().unwrap()).unwrap();
+                        let has = b("fromBlock") <= 95 && 95 <= b("toBlock").min(head);
+                        json!({"jsonrpc": "2.0", "id": 1, "result": if has { vec![json!({"blockNumber": "0x5f"})] } else { vec![] }})
+                    }
+                    m => panic!("{m}"),
+                })
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (at, asked, crate::config::UpstreamConfig::Url(url))
+    }
+
+    #[tokio::test]
+    async fn a_node_behind_the_blocks_asked_does_not_answer_for_them() {
+        let dir = std::env::temp_dir().join(format!("galeed-logs-behind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db"), 1).unwrap();
+        let (late, late_asked, a) = silent_node(90).await;
+        let (_, _, b) = silent_node(100).await;
+        let cfg = crate::config::ChainConfig {
+            id: 1,
+            upstreams: vec![a, b],
+            archive: vec![],
+            forward: vec![],
+            poll_ms: None,
+            start_block: Some(1),
+            names: vec![],
+        };
+        let rules = crate::config::ChainRules {
+            contracts: vec![],
+            events: vec![],
+            classes: vec![],
+            mentions: vec![],
+            start_block: Some(1),
+        };
+        let alarms = Arc::new(crate::alarm::Alarms::new(None, "t".into()));
+        let chain = Chain::open(&cfg, rules, store.clone(), Client::new(), alarms).await.unwrap();
+        chain.cov.write().unwrap().head = 100;
+        let app = Arc::new(App {
+            chains: BTreeMap::new(),
+            store,
+            client: Client::new(),
+            tokens: vec![],
+            started: Instant::now(),
+            lag_alarm: 60,
+            forward_refused: AtomicU64::new(0),
+            backup: None,
+            names: BTreeMap::new(),
+            board: Board::default(),
+        });
+        let ask = |to: u64| {
+            let (app, chain) = (app.clone(), chain.clone());
+            async move { forward_range(&app, &chain, &json!([{}]), 80, to).await.map(|v| v.len()).map_err(|e| e.message) }
+        };
+        // Only the second node has block 95: the first is passed over, not believed.
+        assert_eq!(ask(98).await, Ok(1));
+        assert_eq!(late_asked.load(Ordering::Relaxed), 0);
+        // For blocks it has, the first answers.
+        chain.forward.settle_on(0);
+        assert_eq!(ask(88).await, Ok(0));
+        assert_eq!(late_asked.load(Ordering::Relaxed), 1);
+        // No node has block 105, nor does the follower reach it: an error, never an empty answer.
+        chain.cov.write().unwrap().head = 105;
+        assert!(ask(105).await.unwrap_err().contains("has not reached block 105"));
+        // A block just mined is waited for.
+        chain.cov.write().unwrap().head = 100;
+        let mined = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            late.store(105, Ordering::Relaxed);
+            chain.cov.write().unwrap().head = 105;
+        };
+        assert_eq!(tokio::join!(ask(105), mined).0, Ok(1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
