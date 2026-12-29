@@ -575,9 +575,9 @@ mod tests {
         let r = parse_rules(BUILTIN_RULES).unwrap();
         assert_eq!(r[&11155111].start_block, Some(11715660));
         assert_eq!(r[&8453].start_block, Some(52140621));
-        assert_eq!(r[&8453].contracts.len(), 9);
+        assert_eq!(r[&8453].contracts.len(), 12);
         assert_eq!(r[&84532].start_block, Some(74004532));
-        assert_eq!(r[&84532].contracts.len(), 9);
+        assert_eq!(r[&84532].contracts.len(), 12);
         let inst = r[&1].classes.iter().find(|c| c.name == "eravon-instance").unwrap();
         assert_eq!(
             hex::encode(&inst.code_hashes[0]),
@@ -591,6 +591,32 @@ mod tests {
             hex::encode(&inst.code_hashes[2]),
             "0x231091139f91a9d0914d6e477cb7b93aaac3dc3bbffd0cf452fe6f1fd0cf5519"
         );
+    }
+
+    /// The proxy code hashes and event counts are the ones the two standards state. The first
+    /// generation of companies stays a class of its own, followed by address: its events differ.
+    #[test]
+    fn miknah_and_chelek_contracts_are_collected() {
+        let r = parse_rules(BUILTIN_RULES).unwrap();
+        for id in [1, 10, 8453, 11155111, 11155420, 84532] {
+            let k = &r[&id];
+            for (name, hash, events) in [
+                ("miknah-instance", "0xda5d2dea137975e82a70010ac0f469e3ab7d075e7f9e06d6c8ed26c9e8b59281", 23),
+                ("chelek-company", "0xe9f2d21cd3792d7d3b9ab101e17b6781cbfc32a24eb6cc3cebb66b88ea81cba3", 21),
+                ("chelek-wallet", "0x19d6fcdf625bd9d350cffb4f4f50bdb3381e4c37556329f6d68cbfaf4731456b", 5),
+                ("chelek-book", "0xbce388016d5b0c491da928175333765d6ad8ef4650a34215478f7806581adafe", 13),
+                ("company", "0xd835290ef8e1e5d59fb0272ad79e6bc1ee710c1dcc1050874678e75a666bde6e", 0),
+            ] {
+                let c = k.classes.iter().find(|c| c.name == name).unwrap();
+                assert_eq!(hex::encode(&c.code_hashes[0]), hash, "{name}");
+                assert_eq!(c.events.len(), events, "{name}");
+            }
+            for name in ["miknah-logic", "miknah-panel", "chelek-copies"] {
+                assert!(k.contracts.iter().any(|c| c.name == name), "{name} on {id}");
+            }
+            let flows: Vec<u8> = k.mentions.iter().filter(|m| m.class == "miknah-instance").map(|m| m.pos).collect();
+            assert_eq!(flows, vec![2, 1]);
+        }
     }
 
     fn chain_cfg(id: u64) -> ChainConfig {
@@ -610,7 +636,7 @@ mod tests {
         let all = parse_rules(BUILTIN_RULES).unwrap();
         let m = |id| rules_for(&all, &chain_cfg(id)).unwrap().mentions;
         let base = m(8453);
-        assert_eq!(base.len(), 1);
+        assert_eq!(base.len(), 3);
         assert_eq!(base[0].pos, 2);
         assert_eq!(base[0].class, "eravon-instance");
         assert_eq!(

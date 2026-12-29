@@ -1,4 +1,4 @@
-# Collection rules for the Galeed family (Galeed, Zikaron, Eravon).
+# Collection rules for the Galeed family (Galeed, Zikaron, Eravon, Miknah, Chelek).
 #
 # Three kinds of rule decide what goes into the index:
 #
@@ -95,6 +95,23 @@ name = "eravon-reference-instance"
 address = "0x72ea31c03fb59041f6a4a2cf8505cf651d3324c6"
 deploy = { 11155111 = 12014285 }
 
+# Miknah: the logic contract keeps consents and fund bindings, the panel book the rosters.
+[[contract]]
+name = "miknah-logic"
+address = "0x1694Dc753dADB1d9E4FBd94289cBbC807Ac6e3e1"
+deploy = { 11155111 = 12435348, 11155420 = 53364225, 1 = 26734671, 10 = 161466285, 8453 = 76705027, 84532 = 78045705 }
+
+[[contract]]
+name = "miknah-panel"
+address = "0xC8B495E85131520d795E9779b47Fc71AdDCA22D9"
+deploy = { 11155111 = 12435343, 11155420 = 53364214, 1 = 26734667, 10 = 161466274, 8453 = 76704940, 84532 = 78045672 }
+
+# Chelek: where a company's copies on other chains are recorded.
+[[contract]]
+name = "chelek-copies"
+address = "0x7a6d7d7404ff3b9A0B87A152abd1fA9567DeB000"
+deploy = { 11155111 = 12435299, 11155420 = 53363927, 1 = 26734662, 10 = 161466185, 8453 = 76704020, 84532 = 78042959 }
+
 # ---------------------------------------------------------------- event signatures
 
 [[event]]
@@ -190,13 +207,117 @@ events = [
   "Anchored(address,bytes32,bytes)",
 ]
 
-# Companies: proxies whose runtime code hash is fixed. The birth block is found by
-# bisecting eth_getCode on an archive upstream.
+# Companies of the first generation, found on Sepolia: proxies whose runtime code hash is
+# fixed. The birth block is found by bisecting eth_getCode on an archive upstream.
 [[class]]
 name = "company"
 via = ["Founded(bytes32,uint256,uint256,uint256,address,address)"]
 code_hashes = ["0xd835290ef8e1e5d59fb0272ad79e6bc1ee710c1dcc1050874678e75a666bde6e"]
 birth = "bisect"
+
+# Miknah contracts: EIP-1167 proxies to the logic contract. Opened is the first event of each.
+[[class]]
+name = "miknah-instance"
+via = ["Opened(bytes32,address,address,uint8,bytes32)"]
+eip1167 = ["0x1694Dc753dADB1d9E4FBd94289cBbC807Ac6e3e1"]
+birth = "first-log"
+events = [
+  "Opened(bytes32,address,address,uint8,bytes32)",
+  "Priced(address,uint256,uint256,uint256,uint256,uint256,uint256,uint64)",
+  "PanelFrozen(address,address,uint256,bytes32,address)",
+  "DrawArmed(uint64,uint64)",
+  "Activated(uint64)",
+  "PeriodPaid(uint64,uint256,uint256,bool)",
+  "StandbySettled(uint64,uint256,bool)",
+  "Registered(uint32,bytes32,uint256,uint256)",
+  "OnceCredited(uint256,uint256,bool)",
+  "Noticed(uint8,uint64)",
+  "TermStopped(uint64,uint64,uint8)",
+  "ClaimFiled(uint64,uint8,uint8,uint256)",
+  "ClaimContested(uint64,uint256)",
+  "ClaimFollowedUp(uint64,uint256)",
+  "ClaimEnded(uint64,uint8,uint8,uint256)",
+  "OverduePaid(uint64,uint256)",
+  "JudgeLeft(address,uint64)",
+  "NoJudge()",
+  "Closed(uint8,uint256,uint256,uint256)",
+  "Swept(address,address,uint256)",
+  "Seated(address,bytes32,uint64)",
+  "Committed(bytes32,address,bytes32)",
+  "Anchored(address,bytes32,bytes)",
+]
+
+# Chelek companies, each with a wallet and a trade book of its own: three EIP-1167 proxies.
+[[class]]
+name = "chelek-company"
+via = ["Founded(bytes32,uint256,uint256,uint256,address,address)"]
+eip1167 = ["0xfd7a30a6E27B91e3d40e1D8Bb720a84E1Ddd1F76"]
+birth = "first-log"
+events = [
+  "Founded(bytes32,uint256,uint256,uint256,address,address)",
+  "Proposed(uint256,address,bytes32,bytes32,uint256,uint256,bool)",
+  "Objected(uint256,address)",
+  "Finalized(uint256)",
+  "Affirmed(uint256,address)",
+  "Executed(uint256,address)",
+  "Booked(address,uint256,uint256)",
+  "Withdrawn(address,address,address,uint256)",
+  "Transferred(address,address,uint256)",
+  "SeatsApproved(address,address,uint256)",
+  "SeatsHeld(address,address,uint256)",
+  "Minted(address,uint256,address,uint256)",
+  "Bound(address,address,address)",
+  "FundingAccepted(address,address)",
+  "ScheduleSet(uint256,uint256)",
+  "IssueConsented(uint256,address)",
+  "SuccessorSet(address)",
+  "Appointed(address,uint32,string[])",
+  "Dismissed(address,address)",
+  "RetentionSet(address,uint16,uint256,uint32)",
+  "Rescued(address,uint256)",
+]
+
+# Paid and Swept are common names: finding wallets by them would read the code of every
+# contract that emits one. A wallet whose first event is another is known when it is asked for.
+[[class]]
+name = "chelek-wallet"
+via = ["Funded(address)"]
+eip1167 = ["0x292B0e78b1cdB4De8255B8697b3F707729e84eEB"]
+birth = "first-log"
+events = [
+  "Paid(address,address,uint256)",
+  "Pulled(address,address,uint256)",
+  "Allowed(address,address,uint256)",
+  "Swept(address,address,uint256)",
+  "Funded(address)",
+]
+
+[[class]]
+name = "chelek-book"
+via = [
+  "BidPlaced(uint256,address,address,uint256,uint256,address,uint256)",
+  "Subscribed(uint256,bytes32,address,uint256,uint256)",
+  "Frozen(uint256,bytes32,address,address,uint256,uint256)",
+  "Locked(uint256,bytes32,address,address,uint256,address,uint256)",
+  "MintFired(uint256,bytes32)",
+]
+eip1167 = ["0x5d8a1A16d8c955602d4f487da2314DaBDB8D4e61"]
+birth = "first-log"
+events = [
+  "BidPlaced(uint256,address,address,uint256,uint256,address,uint256)",
+  "Filled(uint256,address,address,uint256,uint256)",
+  "Withdrawn(uint256,address,uint256)",
+  "Restored(uint256,uint256,uint256)",
+  "Subscribed(uint256,bytes32,address,uint256,uint256)",
+  "Frozen(uint256,bytes32,address,address,uint256,uint256)",
+  "Released(uint256,bytes32)",
+  "Thawed(uint256,bytes32)",
+  "Locked(uint256,bytes32,address,address,uint256,address,uint256)",
+  "Collected(uint256,bytes32)",
+  "Unlocked(uint256,bytes32)",
+  "MintFired(uint256,bytes32)",
+  "ReceiptShown(bytes32,bytes[])",
+]
 
 # ---------------------------------------------------------------- mentions
 
@@ -216,3 +337,26 @@ since = { 11155111 = 11998635, 11155420 = 52436766, 1 = 26387027, 10 = 159372716
 lookback = { 11155111 = 7200, 11155420 = 43200, 1 = 7200, 10 = 43200, 8453 = 432000, 84532 = 432000 }
 prove = "erc20-balance"
 until = "Closed(uint8,uint256,uint256,uint256,uint256)"
+
+# Token transfers into and out of Miknah contracts, in any token: the statements the product
+# exports read both ways, from the logic contract's deploy block. Kept from an hour before the
+# contract opens up to its Closed block.
+[[mention]]
+name = "miknah-instance-inflow"
+signature = "Transfer(address,address,uint256)"
+topic = 2
+class = "miknah-instance"
+since = { 11155111 = 12435348, 11155420 = 53364225, 1 = 26734671, 10 = 161466285, 8453 = 76705027, 84532 = 78045705 }
+lookback = { 11155111 = 300, 11155420 = 1800, 1 = 300, 10 = 1800, 8453 = 18000, 84532 = 18000 }
+prove = "erc20-balance"
+until = "Closed(uint8,uint256,uint256,uint256)"
+
+[[mention]]
+name = "miknah-instance-outflow"
+signature = "Transfer(address,address,uint256)"
+topic = 1
+class = "miknah-instance"
+since = { 11155111 = 12435348, 11155420 = 53364225, 1 = 26734671, 10 = 161466285, 8453 = 76705027, 84532 = 78045705 }
+lookback = { 11155111 = 300, 11155420 = 1800, 1 = 300, 10 = 1800, 8453 = 18000, 84532 = 18000 }
+prove = "erc20-balance"
+until = "Closed(uint8,uint256,uint256,uint256)"

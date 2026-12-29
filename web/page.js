@@ -29,8 +29,8 @@ const T = {
     fM: '方法', fIn: '收录范围内', fInV: n => `一次请求可跨整条链，最多返回 ${n} 条日志。`, fOut: '收录范围外', fOutV: n => `转发至公共节点，一次最多 ${n} 个区块。`,
     token: '<访问令牌>', badAddr: '地址格式不正确。请输入以 0x 开头的 40 位十六进制地址。', yes: ms => `已收录 · ${ms} 毫秒`, no: '未收录', fail: '无法读取', checking: '正在检查',
     events: '事件', bridge: '跨链转移', extra: '自动收录', sinceBlock: n => `自第 ${n} 块`,
-    cls: { 'eravon-instance': '每笔 Eravon 订单的合约', company: '公司合约' }, men: '转入 Eravon 订单合约的任何代币', join: '、', stop: '。',
-    names: { 'galeed-registry': '登记合约', 'succession-book': '继任簿', 'zikaron-registry': '登记合约', 'zikaron-registry-sepolia': '登记合约', 'zikaron-revocation': '撤销合约', 'zikaron-revocation-sepolia': '撤销合约', 'eravon-board': '公告板', 'eravon-panel': '名册', 'eravon-logic': '订单合约', 'eravon-logic-2': '订单合约（新一代）', 'eravon-verifier': '验证合约', 'eravon-logic-trial': '订单合约（试用）', 'eravon-reference-instance': '参考订单' },
+    cls: { 'eravon-instance': '每笔 Eravon 订单的合约', 'miknah-instance': '每份 Miknah 合同', 'chelek-company': '每家 Chelek 公司', 'chelek-wallet': '公司钱包', 'chelek-book': '公司的交易簿', company: '公司合约（上一代）' }, men: { 'eravon-instance': '转入 Eravon 订单合约的任何代币', 'miknah-instance': '转入和转出 Miknah 合同的任何代币' }, join: '、', stop: '。',
+    names: { 'galeed-registry': '登记合约', 'succession-book': '继任簿', 'zikaron-registry': '登记合约', 'zikaron-registry-sepolia': '登记合约', 'zikaron-revocation': '撤销合约', 'zikaron-revocation-sepolia': '撤销合约', 'eravon-board': '公告板', 'eravon-panel': '名册', 'eravon-logic': '订单合约', 'eravon-logic-2': '订单合约（新一代）', 'eravon-verifier': '验证合约', 'eravon-logic-trial': '订单合约（试用）', 'eravon-reference-instance': '参考订单', 'miknah-logic': '标准合约', 'miknah-panel': '名册', 'chelek-copies': '多链登记' },
     others: '其他', chain1: '以太坊主网', chain10: 'OP 主网',
   },
   en: {
@@ -55,8 +55,8 @@ const T = {
     fM: 'Methods', fIn: 'Covered logs', fInV: n => `One request may span the whole chain and returns up to ${n} logs.`, fOut: 'Other logs', fOutV: n => `Forwarded to public nodes, up to ${n} blocks per request.`,
     token: '<access token>', badAddr: 'This is not a valid address. Please enter 0x followed by 40 hexadecimal digits.', yes: ms => `Covered · ${ms} ms`, no: 'Not covered', fail: 'Cannot be read', checking: 'Checking',
     events: 'Events', bridge: 'Bridge transfers', extra: 'Added automatically', sinceBlock: n => `from block ${n}`,
-    cls: { 'eravon-instance': 'The contract of every Eravon order', company: 'Company contracts' }, men: 'any token sent to an Eravon order contract', join: '; ', stop: '.',
-    names: { 'galeed-registry': 'Registry', 'succession-book': 'Succession book', 'zikaron-registry': 'Registry', 'zikaron-registry-sepolia': 'Registry', 'zikaron-revocation': 'Revocations', 'zikaron-revocation-sepolia': 'Revocations', 'eravon-board': 'Board', 'eravon-panel': 'Panel book', 'eravon-logic': 'Order contract', 'eravon-logic-2': 'Order contract (new generation)', 'eravon-verifier': 'Verifier', 'eravon-logic-trial': 'Order contract (trial)', 'eravon-reference-instance': 'Reference order' },
+    cls: { 'eravon-instance': 'The contract of every Eravon order', 'miknah-instance': 'every Miknah agreement', 'chelek-company': 'every Chelek company', 'chelek-wallet': 'company wallets', 'chelek-book': 'company trade books', company: 'company contracts (first generation)' }, men: { 'eravon-instance': 'any token sent to an Eravon order contract', 'miknah-instance': 'any token sent to or from a Miknah agreement' }, join: '; ', stop: '.',
+    names: { 'galeed-registry': 'Registry', 'succession-book': 'Succession book', 'zikaron-registry': 'Registry', 'zikaron-registry-sepolia': 'Registry', 'zikaron-revocation': 'Revocations', 'zikaron-revocation-sepolia': 'Revocations', 'eravon-board': 'Board', 'eravon-panel': 'Panel book', 'eravon-logic': 'Order contract', 'eravon-logic-2': 'Order contract (new generation)', 'eravon-verifier': 'Verifier', 'eravon-logic-trial': 'Order contract (trial)', 'eravon-reference-instance': 'Reference order', 'miknah-logic': 'Standard contract', 'miknah-panel': 'Panel book', 'chelek-copies': 'Copies on other chains' },
     others: 'Others', chain1: 'Ethereum', chain10: 'OP Mainnet',
   },
 };
@@ -412,7 +412,7 @@ const BRIDGE = /^(ETHDepositInitiated|ERC20DepositInitiated|DepositForBurn|Messa
 function drawScope() {
   const f = facts(chosen);
   if (!f) return;
-  const fams = [['Galeed', /^(galeed-|succession-)/], ['Eravon', /^eravon-/], ['Zikaron', /^zikaron-/]];
+  const fams = [['Galeed', /^(galeed-|succession-)/], ['Eravon', /^eravon-/], ['Zikaron', /^zikaron-/], ['Miknah', /^miknah-/], ['Chelek', /^chelek-/]];
   const used = new Set(), out = [];
   const fam = (title, body) => { const d = el('div', 'fam'); d.append(el('h3', '', title), body); return d; };
   const list = ks => {
@@ -454,7 +454,7 @@ function drawScope() {
   if (own.length) ev.push(fam(t.events, withFull(own)));
   if (br.length) ev.push(fam(t.bridge, withFull(br)));
   const auto = f.classes.map(c => t.cls[c] || c);
-  if (f.mentions.some(m => m.class === 'eravon-instance')) auto.push(t.men);
+  for (const c of new Set(f.mentions.map(m => m.class))) if (t.men[c]) auto.push(t.men[c]);
   if (auto.length) ev.push(fam(t.extra, el('p', '', auto.join(t.join) + t.stop)));
   $('events').replaceChildren(...ev);
 }
