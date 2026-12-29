@@ -1,7 +1,7 @@
 //! One chain: coverage, head follower, backfill, promotion of code classes.
 
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -21,6 +21,11 @@ const COMMIT_SPAN: u64 = 50_000;
 /// signatures read to the same block, so catching up goes in steps small enough that a rate
 /// limit costs one step, not the whole stretch.
 const FOLLOW_SPAN: u64 = 1_000;
+
+/// Most blocks a backfill reads while it holds the follower: the last stretch, after which its
+/// entries follow the head with the others. Everything before is read beside the follower, so
+/// the length of a backfill and the width of the node it reads from never stop the head.
+const HELD_SPAN: u64 = 100;
 
 /// While every regular upstream rests after a rate limit, the follower turns to a standby one
 /// this often at most. A round takes in every block since the last, so nothing is missed; what
@@ -96,7 +101,7 @@ pub struct Coverage {
 
 /// Mention entries this close to the head are kept up by the mention lane; further behind,
 /// by the backfiller.
-pub const NEAR: u64 = 5_000;
+pub const NEAR: u64 = 1_000;
 
 /// How often the mention lane runs. Queries that need it sooner run it themselves.
 const MENTION_EVERY: Duration = Duration::from_secs(30);
@@ -279,6 +284,9 @@ pub struct Chain {
     final_checked: AtomicU64,
     /// The last block compared with another upstream.
     pub checked: AtomicU64,
+    /// Rollbacks so far: what was read beside the follower across one is of the old branch
+    /// above the finalized block.
+    reorgs: AtomicU64,
 }
 
 /// What reading code for queries has learned; see `recognize`.
@@ -387,6 +395,7 @@ impl Chain {
             asked: Mutex::new(Asked::default()),
             final_checked: AtomicU64::new(0),
             checked: AtomicU64::new(0),
+            reorgs: AtomicU64::new(0),
         });
         chain.init().await?;
         Ok(chain)
@@ -810,8 +819,7 @@ impl Chain {
                 c.refilling_to = None;
             }
         }
-        Purpose::new("code").run(self.promote(&logs)).await;
-        self.end_mentions(&logs).await;
+        self.take_from(&logs).await;
         self.status.lock().unwrap().last_error = None;
         Ok(end < latest.number)
     }
@@ -832,6 +840,7 @@ impl Chain {
             return Err(why);
         }
         tracing::warn!(chain = self.id, from = h, to = fnum, "reorg: rolling back to the finalized block");
+        self.reorgs.fetch_add(1, Ordering::Relaxed);
         {
             let mut c = self.cov.write().unwrap();
             for v in c.watch.values_mut() {
@@ -932,36 +941,53 @@ impl Chain {
             plan(&lag_a, &lag_t, &lag_m, c.head)
         };
         let Some(job) = job else { return Ok(false) };
-        let reaches_head = {
-            let c = self.cov.read().unwrap();
-            job.to >= c.head
-        };
-        if reaches_head {
-            // The last stretch: hold the follower so the head cannot move under us.
-            let _g = self.lock.lock().await;
-            let head = self.cov.read().unwrap().head;
-            let keys = job.keys.clone();
-            let from = job.from;
-            if from <= head {
-                self.backfill_read(keys, from, head).await?;
-            } else {
-                self.commit_backfill(Vec::new(), keys, head).await?;
-            }
+        let head = self.cov.read().unwrap().head;
+        if job.to < head {
+            self.backfill_read(job.keys, job.from, job.to, None).await?;
+        } else if job.from + HELD_SPAN <= head {
+            // Close to the head first, with the follower running.
+            self.backfill_read(job.keys, job.from, head - HELD_SPAN / 2, None).await?;
         } else {
-            self.backfill_read(job.keys, job.from, job.to).await?;
+            // The last stretch: hold the follower so the head cannot move under us.
+            let g = self.lock.lock().await;
+            let head = self.cov.read().unwrap().head;
+            if job.from <= head {
+                self.backfill_read(job.keys, job.from, head, Some(g)).await?;
+            } else {
+                self.commit_backfill(Vec::new(), job.keys, head).await?;
+            }
         }
         Ok(true)
     }
 
     /// Read a stretch and keep whatever was read, also when the upstreams stop half way.
-    async fn backfill_read(self: &Arc<Self>, keys: Keys, from: u64, to: u64) -> Result<(), String> {
+    /// `held` is the follower's lock when the caller has it; otherwise the follower runs on and
+    /// waits only while the stretch is stored.
+    async fn backfill_read(self: &Arc<Self>, keys: Keys, from: u64, to: u64, held: Option<tokio::sync::MutexGuard<'_, ()>>) -> Result<(), String> {
         // A long stretch can wait for the regular upstreams to rest; a short one is a contract
         // just deployed.
         let standby = if to - from < FOLLOW_SPAN { Standby::Yes } else { Standby::UnlessResting };
+        let reorgs = self.reorgs.load(Ordering::Relaxed);
         let read = fetch_prefix(&self.client, &self.main, &keys, from, to, BULK);
-        let r = Purpose::new("backfill").standby(standby).patient().run(read).await;
+        let mut r = Purpose::new("backfill").standby(standby).patient().run(read).await;
         if r.next > from {
-            self.commit_backfill(r.logs, keys, r.next - 1).await?;
+            let beside = held.is_none();
+            let g = match held {
+                Some(g) => g,
+                None => self.lock.lock().await,
+            };
+            if beside && self.reorgs.load(Ordering::Relaxed) != reorgs {
+                let fin = self.cov.read().unwrap().final_num;
+                r.next = r.next.min(fin + 1);
+                r.logs.retain(|l| l.block_num <= fin);
+            }
+            if r.next > from {
+                self.store_backfill(&r.logs, keys, r.next - 1).await?;
+                // The code of new contracts is read with the follower running again.
+                let g = if beside { None } else { Some(g) };
+                self.take_from(&r.logs).await;
+                drop(g);
+            }
         }
         match r.error {
             None => Ok(()),
@@ -970,8 +996,20 @@ impl Chain {
     }
 
     async fn commit_backfill(self: &Arc<Self>, logs: Vec<Log>, keys: Keys, to: u64) -> Result<(), String> {
+        self.store_backfill(&logs, keys, to).await?;
+        self.take_from(&logs).await;
+        Ok(())
+    }
+
+    /// What newly stored logs say about contracts: new members, and orders that ended.
+    async fn take_from(self: &Arc<Self>, logs: &[Log]) {
+        Purpose::new("code").run(self.promote(logs)).await;
+        self.end_mentions(logs).await;
+    }
+
+    async fn store_backfill(self: &Arc<Self>, logs: &[Log], keys: Keys, to: u64) -> Result<(), String> {
         let id = self.id;
-        let lg = logs.clone();
+        let lg = logs.to_vec();
         let k2 = keys.clone();
         self.store
             .write(move |c| db::commit_backfill(c, id, &lg, &k2, to))
@@ -1003,8 +1041,6 @@ impl Chain {
                 }
             }
         }
-        Purpose::new("code").run(self.promote(&logs)).await;
-        self.end_mentions(&logs).await;
         Ok(())
     }
 
@@ -1487,7 +1523,8 @@ impl Chain {
     // ------------------------------------------------------------ reconcile
 
     /// Every few hours, read the newly finalized stretch again from another upstream and
-    /// compare it with the index. A difference raises an alarm; nothing is rewritten. The
+    /// compare it with the index. A log the index lacks is added once a second upstream shows
+    /// it too; any other difference raises an alarm, and nothing held is ever rewritten. The
     /// stretch is compared span by span and each compared span is recorded, so a refusal or a
     /// restart resumes where the comparison stopped.
     pub async fn reconcile(self: Arc<Self>) {
@@ -1575,7 +1612,7 @@ impl Chain {
                 let to = fin.min(from + span.min(u.width()) - 1);
                 match self.reconcile_range(i, from, to, pause / 2).await {
                     Ok(c) => {
-                        found = Some((c, to));
+                        found = Some((c, to, i));
                         break;
                     }
                     Err(e) => {
@@ -1588,7 +1625,7 @@ impl Chain {
                     }
                 }
             }
-            let Some((c, to)) = found else {
+            let Some((c, to, c_other)) = found else {
                 if let Some(left) = resting.filter(|_| !again) {
                     tokio::time::sleep(left.max(pause)).await;
                     continue;
@@ -1609,7 +1646,8 @@ impl Chain {
                     continue;
                 }
                 Compared::TooMany => return Err(format!("block {from} holds too many logs to compare")),
-                Compared::Differs(diff) => {
+                Compared::Differs { missing, keys, .. } if self.repair(c_other, &keys, &missing).await? > 0 => continue,
+                Compared::Differs { detail: diff, .. } => {
                     let d2 = diff.clone();
                     let _ = self.store.write(move |c| db::audit(c, id, "reconcile", &d2)).await;
                     self.alarms.raise(&format!("reconcile-{id}"), &format!("chain {id}: {diff}")).await;
@@ -1702,15 +1740,62 @@ impl Chain {
             dedup(&mut theirs);
             let strip = |v: &[Log]| v.iter().map(|l| Log { block_ts: None, ..l.clone() }).collect::<Vec<_>>();
             if strip(&mine) != strip(&theirs) {
-                return Ok(Compared::Differs(format!(
-                    "blocks {from}..{to}: the index holds {} logs, {} answered {}",
-                    mine.len(),
-                    self.main.list[other].host,
-                    theirs.len()
-                )));
+                let have: HashSet<(u64, u64)> = mine.iter().map(|l| (l.block_num, l.log_index)).collect();
+                return Ok(Compared::Differs {
+                    detail: format!(
+                        "blocks {from}..{to}: the index holds {} logs, {} answered {}",
+                        mine.len(),
+                        self.main.list[other].host,
+                        theirs.len()
+                    ),
+                    missing: theirs.into_iter().filter(|l| !have.contains(&(l.block_num, l.log_index))).collect(),
+                    keys,
+                });
             }
         }
         Ok(Compared::Same)
+    }
+
+    /// Add finalized logs the index lacks and upstream `other` showed: a node may name a new
+    /// block before it has its logs, and answer that there are none. Each block's are added
+    /// only when a second regular upstream shows the same ones. Returns how many were added.
+    async fn repair(self: &Arc<Self>, other: usize, keys: &Keys, missing: &[Log]) -> Result<usize, String> {
+        let mut blocks: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
+        for l in missing {
+            blocks.entry(l.block_num).or_default().push(l.clone());
+        }
+        let bare = |l: &Log| Log { block_ts: None, ..l.clone() };
+        let mut sure: Vec<Log> = Vec::new();
+        for (b, logs) in blocks {
+            for (_, u) in self.main.list.iter().enumerate().filter(|(i, u)| *i != other && !u.standby) {
+                let Ok(seen) = self.client.logs(u, keys, b, b, BULK).await else { continue };
+                let seen: Vec<Log> = seen.iter().map(bare).collect();
+                if logs.iter().all(|l| seen.contains(&bare(l))) {
+                    sure.extend(logs);
+                    break;
+                }
+            }
+        }
+        if sure.is_empty() {
+            return Ok(0);
+        }
+        let id = self.id;
+        let lg = sure.clone();
+        let blocks: BTreeSet<u64> = sure.iter().map(|l| l.block_num).collect();
+        let detail = format!("added {} logs left out of blocks {blocks:?}", sure.len());
+        let d2 = detail.clone();
+        let n = self
+            .store
+            .write(move |c| {
+                let n = db::insert_logs(c, id, &lg)?;
+                db::audit(c, id, "repair", &d2)?;
+                Ok(n)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        tracing::warn!(chain = id, "reconcile: {detail}");
+        self.take_from(&sure).await;
+        Ok(n)
     }
 
     // ------------------------------------------------------------ admin
@@ -1740,7 +1825,12 @@ impl Chain {
 
 enum Compared {
     Same,
-    Differs(String),
+    Differs {
+        detail: String,
+        /// The logs under `keys` the upstream showed and the index lacks.
+        missing: Vec<Log>,
+        keys: Keys,
+    },
     /// More logs than one query returns: compare a shorter span.
     TooMany,
 }
@@ -2161,6 +2251,8 @@ mod tests {
         width: u64,
         /// Leaves this block's log out.
         hole: AtomicU64,
+        /// Milliseconds an eth_getLogs answer takes.
+        slow: AtomicU64,
         /// Runtime code by address; an address missing here gets an error.
         code: Mutex<HashMap<String, String>>,
     }
@@ -2221,12 +2313,19 @@ mod tests {
             calls: AtomicU64::new(0),
             width,
             hole: AtomicU64::new(0),
+            slow: AtomicU64::new(0),
             code: Mutex::new(HashMap::new()),
         });
         let served = n.clone();
         let app = axum::Router::new().fallback(move |body: axum::Json<serde_json::Value>| {
             let n = served.clone();
-            async move { axum::Json(answer(&n, &body.0)) }
+            async move {
+                let slow = n.slow.load(Ordering::Relaxed);
+                if slow > 0 && body.0["method"] == "eth_getLogs" {
+                    tokio::time::sleep(Duration::from_millis(slow)).await;
+                }
+                axum::Json(answer(&n, &body.0))
+            }
         });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -2318,6 +2417,67 @@ mod tests {
         }
         assert_eq!(held(&c).await, 320);
         assert!(c.cov.read().unwrap().watch.values().all(|(_, to)| *to == 33_000));
+    }
+
+    #[tokio::test]
+    async fn a_long_backfill_does_not_stop_the_head() {
+        let (n, cfg) = node(44_000, 100).await;
+        let c = chain_at("beside", 1_001, vec![cfg]).await;
+        // 430 calls of 10 ms: over four seconds, all of it within one segment of the head.
+        n.slow.store(10, Ordering::Relaxed);
+        let (follow, fill) = (tokio::spawn(c.clone().follow()), tokio::spawn(c.clone().backfill()));
+        for i in 1..=10u64 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            n.latest.store(44_000 + i, Ordering::Relaxed);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let cov = c.cov.read().unwrap();
+            assert_eq!(cov.head, 44_010);
+            assert!(cov.watch.values().all(|(_, to)| *to < 44_000), "the backfill is over already");
+        }
+        // It joins the head all the same.
+        let begun = Instant::now();
+        while !c.cov.read().unwrap().watch.values().all(|(_, to)| *to == 44_010) || !c.cov.read().unwrap().sigs.values().all(|to| *to == 44_010) {
+            assert!(begun.elapsed() < Duration::from_secs(30));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(held(&c).await, 430);
+        c.stop();
+        c.wake_backfill.notify_one();
+        follow.await.unwrap();
+        fill.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_backfill_across_a_reorg_keeps_the_finalized_part_alone() {
+        let (n, cfg) = node(20_000, 1_000).await;
+        let c = chain_at("across", 1_001, vec![cfg]).await;
+        n.latest.store(33_000, Ordering::Relaxed);
+        while c.round().await.unwrap() {}
+        n.slow.store(20, Ordering::Relaxed);
+        let step = tokio::spawn({
+            let c = c.clone();
+            async move { c.backfill_step().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The head turns out to be of another branch while the stretch is being read.
+        n.latest.store(33_001, Ordering::Relaxed);
+        {
+            let _g = c.lock.try_lock().expect("the follower is free");
+            c.cov.write().unwrap().head_hash = [9; 32];
+            assert!(c.round().await.unwrap());
+        }
+        assert!(!step.is_finished());
+        step.await.unwrap().unwrap();
+        assert!(c.cov.read().unwrap().watch.values().all(|(_, to)| *to <= 20_000));
+        assert!(held(&c).await <= 190);
+        // Nothing is lost.
+        n.slow.store(0, Ordering::Relaxed);
+        while c.round().await.unwrap() {}
+        while c.backfill_step().await.unwrap() {}
+        assert_eq!(held(&c).await, 320);
+        assert!(c.cov.read().unwrap().watch.values().all(|(_, to)| *to == 33_001));
     }
 
     #[tokio::test]
@@ -2418,6 +2578,46 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("blocks 9001..10000: the index holds 10 logs"), "{found:?}");
+    }
+
+    async fn audited(c: &Arc<Chain>, kind: &'static str) -> Vec<String> {
+        c.store
+            .read(move |x| {
+                let mut st = x.prepare("SELECT detail FROM audit WHERE kind = ?")?;
+                let r = st.query_map([kind], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                Ok(r)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reconcile_adds_a_log_left_out_at_the_head_once_a_second_upstream_shows_it() {
+        let (a, main) = node(1_000, 10_000).await;
+        let (b, other) = node(1_000, 5_000).await;
+        let c = chain_at("repair", 1_001, vec![main, other]).await;
+        while c.backfill_step().await.unwrap() {}
+        for x in [&a, &b] {
+            x.latest.store(21_000, Ordering::Relaxed);
+            x.fin.store(21_000, Ordering::Relaxed);
+        }
+        // The node followed names block 9,500 and has no logs for it yet.
+        a.hole.store(9_500, Ordering::Relaxed);
+        while c.round().await.unwrap() {}
+        c.maybe_update_final().await;
+        assert_eq!(held(&c).await, 199);
+        // Nobody confirms it: an alarm, and nothing is added.
+        c.reconcile_pass(Duration::ZERO).await.unwrap();
+        assert_eq!(held(&c).await, 199);
+        assert_eq!((audited(&c, "reconcile").await.len(), audited(&c, "repair").await.len()), (1, 0));
+        // The node has the logs by now: added, and the span is compared to its end.
+        a.hole.store(0, Ordering::Relaxed);
+        c.checked.store(1_000, Ordering::Relaxed);
+        c.reconcile_pass(Duration::ZERO).await.unwrap();
+        assert_eq!(held(&c).await, 200);
+        assert_eq!(audited(&c, "repair").await, vec!["added 1 logs left out of blocks {9500}"]);
+        assert_eq!(audited(&c, "reconcile").await.len(), 1);
+        assert_eq!(c.checked.load(Ordering::Relaxed), 21_000);
     }
 
     fn standby(cfg: crate::config::UpstreamConfig, calls: u64) -> crate::config::UpstreamConfig {
