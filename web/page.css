@@ -79,15 +79,13 @@ h1{display:flex;align-items:center;gap:16px;font-size:clamp(28px,4vw,42px);line-
 .rise .core i{animation:grow .7s var(--ease) both;animation-delay:calc(var(--i)*4ms)}
 @keyframes grow{from{transform:scaleY(0)}}
 
-.more{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:28px 56px;padding:6px 26px 26px}
-.more h3{font-size:13px;font-weight:500;color:var(--ink3);margin-bottom:8px}
+.more{padding:4px 26px 24px}
+.more dl{display:grid;grid-template-columns:minmax(0,225fr) minmax(0,130fr) minmax(0,185fr) minmax(0,110fr) minmax(0,240fr);gap:24px;font-size:14px;white-space:nowrap}
+.more dt{font-size:13px;color:var(--ink2)}
+.more dd{margin-top:2px;color:var(--strong);font-variant-numeric:tabular-nums}
 .kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 24px;font-size:14px}
 .kv dt{color:var(--ink2)}
 .kv dd{color:var(--strong);text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.ups{list-style:none;font-size:14px}
-.ups li{display:grid;grid-template-columns:7px minmax(0,1fr) auto;gap:10px;align-items:center;padding-block:3.5px}
-.ups span:nth-child(2){overflow-wrap:anywhere;color:var(--strong)}
-.ups span:last-child{color:var(--ink2);font-variant-numeric:tabular-nums}
 
 /* 小节 */
 main>section,.two{margin-top:clamp(52px,7vw,84px)}
@@ -181,6 +179,12 @@ footer{margin-top:clamp(64px,9vw,112px);border-top:1px solid var(--hair)}
 #tip b{display:block;font-weight:600;font-size:14px}
 .stale #chains,.stale .figs,.stale .two{opacity:.5;transition:opacity .4s}
 
+@media (max-width:1060px){
+  .more dl{grid-template-columns:minmax(0,1fr);gap:7px;white-space:normal}
+  .more div{display:flex;justify-content:space-between;gap:24px}
+  .more dt{flex:none;font-size:14px}
+  .more dd{text-align:right;margin-top:0;overflow-wrap:anywhere}
+}
 @media (max-width:920px){
   .two,.how{grid-template-columns:minmax(0,1fr)}
   .cols{display:none}
@@ -188,7 +192,7 @@ footer{margin-top:clamp(64px,9vw,112px);border-top:1px solid var(--hair)}
   .row .core{grid-column:1/-1;grid-row:2;height:34px}
   .row .n.q{display:none}
   .item:first-child{border-top:0}
-  .more{grid-template-columns:minmax(0,1fr);padding-inline:18px}
+  .more{padding-inline:18px}
 }
 @media (max-width:640px){
   .top nav{gap:16px}.top nav a{display:none}

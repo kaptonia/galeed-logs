@@ -17,8 +17,7 @@ const T = {
     up: t => `已连续运行 ${t}`, troubles: '其余各链正常。',
     ok: '正常', filling: '正常 · 正在补录', late: t => `落后 ${t}`, halted: '已停止',
     figLogs: '已收日志', figQ: '近 24 小时查询', figMs: '通常处理时间', unitLogs: '条', unitQ: '次', under: n => `${n} 毫秒内`,
-    from: '收录起点', block: n => `第 ${n} 块`, final: '已终局', checked: '已与其他节点核对至', last: '最近一条日志', addr: '连接地址', ups: '数据来源', none: '暂无',
-    using: '使用中', ready: '可用', standby: '备用', resting: n => `限流 · ${n} 秒后恢复`, unread: '暂无响应',
+    from: '收录起点', block: n => `第 ${n} 块`, final: '已终局', checked: '已与其他节点核对至', last: '最近一条日志', addr: '连接地址', none: '暂无',
     over: (a, b) => `${a} 至 ${b}`, nlogs: n => `${n} 条日志`,
     r24: '24 小时', r30: '30 天', now: '现在', today: '今天', ago24: '24 小时前', ago30: '30 天前', good: '正常', slow: '短暂落后', bad: '中断', blank: '无记录',
     avail: p => `可用 ${p}`, worst: t => `最多落后 ${t}`,
@@ -43,8 +42,7 @@ const T = {
     up: t => `Running for ${t}`, troubles: 'The other chains are up to date.',
     ok: 'Up to date', filling: 'Up to date · backfilling', late: t => `${t} behind`, halted: 'Stopped',
     figLogs: 'Logs stored', figQ: 'Queries in 24 hours', figMs: 'Typical processing time', unitLogs: '', unitQ: '', under: n => `under ${n} ms`,
-    from: 'Covered from', block: n => `block ${n}`, final: 'Finalized', checked: 'Compared with another node to', last: 'Latest log', addr: 'Address', ups: 'Sources', none: 'None yet',
-    using: 'In use', ready: 'Ready', standby: 'Standby', resting: n => `Rate limited · back in ${n} s`, unread: 'No response',
+    from: 'Covered from', block: n => `block ${n}`, final: 'Finalized', checked: 'Cross-checked to', last: 'Latest log', addr: 'Address', none: 'None yet',
     over: (a, b) => `${a} to ${b}`, nlogs: n => `${n} logs`,
     r24: '24 hours', r30: '30 days', now: 'Now', today: 'Today', ago24: '24 hours ago', ago30: '30 days ago', good: 'Normal', slow: 'Briefly behind', bad: 'Interrupted', blank: 'No record',
     avail: p => `${p} available`, worst: t => `at most ${t} behind`,
@@ -265,24 +263,13 @@ function drawChain(id) {
   r.b.setAttribute('aria-expanded', String(on));
   r.more.hidden = !on;
   if (!on) return;
-  const now = Date.now() / 1000, left = el('div'), right = el('div');
+  const now = Date.now() / 1000;
   const pairs = [[t.from, f ? t.block(nf(f.start)) + (f.first_log ? ' · ' + when(f.first_log, { year: 'numeric', month: 'short' }) : '') : ''],
     [t.final, t.block(nf(c.finalized))], [t.checked, c.checked ? t.block(nf(c.checked)) : t.none],
     [t.last, f && f.last_log ? ago(now - f.last_log) : t.none], [t.addr, url(id)]];
-  left.append(kv(pairs));
-  right.append(el('h3', '', t.ups));
-  const seen = new Set(), ul = el('ul', 'ups');
-  for (const u of c.upstreams) {
-    const name = u.host.replace(/ #\d+$/, '');
-    if (u.standby && seen.has(name)) continue;
-    seen.add(name);
-    const li = el('li');
-    const [cls, word] = u.host === c.upstream ? ['ok', t.using] : u.resting_seconds != null ? ['warn', t.resting(Math.max(1, u.resting_seconds))] : u.standby ? ['', t.standby] : u.head == null ? ['', t.unread] : ['ok', t.ready];
-    li.append(el('span', 'dot ' + cls), el('span', '', name), el('span', '', word));
-    ul.append(li);
-  }
-  right.append(ul);
-  r.more.replaceChildren(left, right);
+  const list = el('dl');
+  for (const [k, v] of pairs) { const d = el('div'); d.append(el('dt', '', k), el('dd', '', v)); list.append(d); }
+  r.more.replaceChildren(list);
 }
 
 // ---------------------------------------------------------------- record

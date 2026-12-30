@@ -47,38 +47,36 @@ upstreams = [
   { url = "https://rpc.flashbots.net", max_blocks = 2000 },
   { url = "https://ethereum-rpc.publicnode.com", max_blocks = 1000 }, # recent blocks only
   "https://rpc.mevblocker.io",
-  { url = "https://mainnet.gateway.tenderly.co", max_blocks = 1500 },
 ]
 
 [[chain]]
 id = 10
 upstreams = [
   "https://mainnet.optimism.io",
-  { url = "https://optimism.gateway.tenderly.co", max_blocks = 9000 },
   { url = "https://optimism.drpc.org", max_blocks = 100 },
 ]
 
 [[chain]]
 id = 8453
 upstreams = [
-  "https://base.gateway.tenderly.co",
   { url = "https://base.drpc.org", max_blocks = 100 },
   { url = "https://8453.rpc.thirdweb.com", max_blocks = 1000 },
+  { url = "https://base-public.nodies.app", max_blocks = 50 },
+  { url = "https://base-mainnet.public.blastapi.io", max_blocks = 10 },
 ]
 
 [[chain]]
 id = 84532
 upstreams = [
-  "https://base-sepolia.gateway.tenderly.co",
   { url = "https://sepolia.base.org", max_blocks = 200 },
   { url = "https://84532.rpc.thirdweb.com", max_blocks = 1000 },
+  { url = "https://base-sepolia-public.nodies.app", max_blocks = 50 },
 ]
 
 [[chain]]
 id = 11155111
 upstreams = [
   "https://rpc.sepolia.ethpandaops.io",
-  { url = "https://sepolia.gateway.tenderly.co", max_blocks = 1400 },
   { url = "https://sepolia.drpc.org", max_blocks = 100 },
 ]
 
@@ -86,7 +84,6 @@ upstreams = [
 id = 11155420
 upstreams = [
   "https://sepolia.optimism.io",
-  { url = "https://optimism-sepolia.gateway.tenderly.co", max_blocks = 9000 },
   { url = "https://optimism-sepolia.drpc.org", max_blocks = 100 },
 ]
 
